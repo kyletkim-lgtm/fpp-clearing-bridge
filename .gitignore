@@ -11,3 +11,4 @@ mcp_config.json
 *.log
 *.pem
 *.key
+*.bak
