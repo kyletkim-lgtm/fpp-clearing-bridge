@@ -56,6 +56,25 @@ const MICRO_FACTOR = 10000n;
 const DOCKET_ID = "DAT-IP-2026-FPP-08-REV2";
 const ENTITY_ID = "Direct Access Technologies LLC (CAGE: 26UM9 | UEI: QLPEB23M93L5)";
 
+const UNIVERSAL_SECURITY_HEADERS: Record<string, string> = {
+  "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Permissions-Policy": "geolocation=(), microphone=(), camera=()"
+};
+
+function applySecurityHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(UNIVERSAL_SECURITY_HEADERS)) {
+    headers.set(k, v);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
+
 function absBigInt(x: bigint): bigint {
   return x < 0n ? -x : x;
 }
@@ -117,6 +136,20 @@ function formatMinorToDecimal(minor: bigint, scale: number): string {
 
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256StringHex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 async function computeSha256Hex(header: Uint8Array, payload: Uint8Array): Promise<string> {
@@ -305,7 +338,7 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Payment-Proof",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Payment-Proof, Mcp-Method, Mcp-Name",
       ...extraHeaders,
     },
   });
@@ -398,229 +431,250 @@ async function exportCsv(){
 </body>
 </html>`;
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const publicOrAuthGate = await handlePublicDiscoveryAndWebhook(request, env as any);
-    if (publicOrAuthGate instanceof Response) return publicOrAuthGate;
-    request = publicOrAuthGate;
-    if (request.method === "OPTIONS") {
-      return new Response(null, {
-        status: 204,
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Payment-Proof",
+async function handleInnerFetch(request: Request, env: Env): Promise<Response> {
+  const publicOrAuthGate = await handlePublicDiscoveryAndWebhook(request, env as any);
+  if (publicOrAuthGate instanceof Response) return publicOrAuthGate;
+  request = publicOrAuthGate;
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Payment-Proof, Mcp-Method, Mcp-Name",
+      },
+    });
+  }
+
+  const url = new URL(request.url);
+
+  if (request.method === "GET" && url.pathname === "/") {
+    return new Response(CONSOLE_HTML, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"
+      },
+    });
+  }
+
+  if (request.method === "GET" && url.pathname.startsWith("/v1/verify/")) {
+    const hash = url.pathname.replace("/v1/verify/", "").trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(hash)) {
+      return jsonResponse({ verified: false, error: "Invalid SHA-256 hex digest: expected 64 hexadecimal characters" }, 400);
+    }
+    const row = await env.FPP_LEDGER.prepare(
+      `SELECT batch_id, currency, scale, leg_count, settled_total_minor,
+              prev_micro_units, released_minor, next_micro_units,
+              header_hex, sha256_provenance, created_at
+       FROM sealed_clearing_batches WHERE sha256_provenance = ?1`
+    )
+      .bind(hash)
+      .first();
+
+    if (!row) return jsonResponse({ verified: false, error: "Digest not found" }, 404);
+    return jsonResponse({ verified: true, docket: DOCKET_ID, record: row });
+  }
+
+  const authHeader = request.headers.get("Authorization") || "";
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const paymentProof = request.headers.get("X-Payment-Proof");
+  let hasValidBearer = false;
+  if (env.API_SHARED_KEY && token) {
+    const [tokenDigest, masterDigest] = await Promise.all([
+      sha256StringHex(token),
+      sha256StringHex(env.API_SHARED_KEY),
+    ]);
+    hasValidBearer = timingSafeEqualHex(tokenDigest, masterDigest);
+  }
+
+  if (!hasValidBearer) {
+    if (env.REQUIRE_PAYMENT_GATE === "true" && !paymentProof) {
+      const unitMicroUsd = env.UNIT_PRICE_MICRO_USD || "5000";
+      return jsonResponse(
+        {
+          error: "Payment Required",
+          docket: DOCKET_ID,
+          unitPriceMicroUsd: unitMicroUsd,
+          settlementRail: env.LIGHTNING_NODE_ENDPOINT || "https://directaccessadvisory.com",
+          instruction: "Provide Bearer token or attach X-Payment-Proof preimage/receipt header.",
         },
-      });
-    }
-
-    const url = new URL(request.url);
-
-    if (request.method === "GET" && url.pathname === "/") {
-      return new Response(CONSOLE_HTML, {
-        status: 200,
-        headers: { "Content-Type": "text/html; charset=utf-8" },
-      });
-    }
-
-    if (request.method === "GET" && url.pathname.startsWith("/v1/verify/")) {
-      const hash = url.pathname.replace("/v1/verify/", "").trim().toLowerCase();
-      const row = await env.FPP_LEDGER.prepare(
-        `SELECT batch_id, currency, scale, leg_count, settled_total_minor,
-                prev_micro_units, released_minor, next_micro_units,
-                header_hex, sha256_provenance, created_at
-         FROM sealed_clearing_batches WHERE sha256_provenance = ?1`
-      )
-        .bind(hash)
-        .first();
-
-      if (!row) return jsonResponse({ verified: false, error: "Digest not found" }, 404);
-      return jsonResponse({ verified: true, docket: DOCKET_ID, record: row });
-    }
-
-    const authHeader = request.headers.get("Authorization");
-    const paymentProof = request.headers.get("X-Payment-Proof");
-    const hasValidBearer = Boolean(env.API_SHARED_KEY && authHeader === `Bearer ${env.API_SHARED_KEY}`);
-
-    if (!hasValidBearer) {
-      if (env.REQUIRE_PAYMENT_GATE === "true" && !paymentProof) {
-        const unitMicroUsd = env.UNIT_PRICE_MICRO_USD || "5000";
-        return jsonResponse(
-          {
-            error: "Payment Required",
-            docket: DOCKET_ID,
-            unitPriceMicroUsd: unitMicroUsd,
-            settlementRail: env.LIGHTNING_NODE_ENDPOINT || "https://directaccessadvisory.com",
-            instruction: "Provide Bearer token or attach X-Payment-Proof preimage/receipt header.",
-          },
-          402,
-          {
-            "WWW-Authenticate": `L402 realm="FPP-08-REV2", price_micro_usd="${unitMicroUsd}"`,
-          }
-        );
-      }
-      if (env.API_SHARED_KEY && env.REQUIRE_PAYMENT_GATE !== "true") {
-        return jsonResponse({ error: "Unauthorized" }, 401);
-      }
-    }
-
-    try {
-      if (request.method === "GET" && url.pathname === "/v1/billing/export") {
-        const tenantId = url.searchParams.get("tenantId")?.trim();
-        const period = (url.searchParams.get("period") || new Date().toISOString().slice(0, 7)).trim();
-        const format = (url.searchParams.get("format") || "json").trim().toLowerCase();
-        const unitMicroUsd = BigInt(env.UNIT_PRICE_MICRO_USD || "5000");
-
-        const query = tenantId
-          ? env.FPP_LEDGER.prepare(
-              "SELECT tenant_id, billing_period, verified_calls, verified_legs, updated_at FROM billing_metering_ledger WHERE tenant_id = ?1 AND billing_period = ?2"
-            ).bind(tenantId, period)
-          : env.FPP_LEDGER.prepare(
-              "SELECT tenant_id, billing_period, verified_calls, verified_legs, updated_at FROM billing_metering_ledger WHERE billing_period = ?1"
-            ).bind(period);
-
-        const rows = await query.all<{
-          tenant_id: string;
-          billing_period: string;
-          verified_calls: number;
-          verified_legs: number;
-          updated_at: string;
-        }>();
-
-        const items = (rows.results || []).map((r) => {
-          const feeMicroUsd = BigInt(r.verified_calls) * unitMicroUsd;
-          const feeCents = roundHalfEvenRational(feeMicroUsd, 10000n);
-          return {
-            tenantId: r.tenant_id,
-            billingPeriod: r.billing_period,
-            verifiedCalls: r.verified_calls,
-            verifiedLegs: r.verified_legs,
-            feeCents: feeCents.toString(),
-            feeUsd: formatMinorToDecimal(feeCents, 2),
-            updatedAt: r.updated_at,
-          };
-        });
-
-        if (format === "csv") {
-          const lines = [
-            "JournalNo,JournalDate,AccountName,Debits,Credits,Description,Name",
-          ];
-          const journalDate = `${period}-28`;
-          for (const item of items) {
-            const jNo = `FPP-${item.billingPeriod}-${item.tenantId}`;
-            const desc = `Deterministic Clearing Bridge (${item.verifiedCalls} frames / ${item.verifiedLegs} legs) - ${DOCKET_ID}`;
-            lines.push(
-              `"${jNo}","${journalDate}","Automated Clearing & Reconciliation Fee","${item.feeUsd}","","${desc}","Direct Access Technologies LLC"`
-            );
-            lines.push(
-              `"${jNo}","${journalDate}","Accounts Payable","","${item.feeUsd}","${desc}","Direct Access Technologies LLC"`
-            );
-          }
-          return new Response(lines.join("\n"), {
-            status: 200,
-            headers: {
-              "Content-Type": "text/csv; charset=utf-8",
-              "Content-Disposition": `attachment; filename="qboa_fpp_billing_${period}.csv"`,
-            },
-          });
+        402,
+        {
+          "WWW-Authenticate": `L402 realm="FPP-08-REV2", price_micro_usd="${unitMicroUsd}"`,
         }
+      );
+    }
+    if (env.API_SHARED_KEY && env.REQUIRE_PAYMENT_GATE !== "true") {
+      return jsonResponse({ error: "Unauthorized" }, 401);
+    }
+  }
 
-        return jsonResponse({ docket: DOCKET_ID, entity: ENTITY_ID, period, items });
-      }
+  try {
+    if (request.method === "GET" && url.pathname === "/v1/billing/export") {
+      const tenantId = url.searchParams.get("tenantId")?.trim();
+      const period = (url.searchParams.get("period") || new Date().toISOString().slice(0, 7)).trim();
+      const format = (url.searchParams.get("format") || "json").trim().toLowerCase();
+      const unitMicroUsd = BigInt(env.UNIT_PRICE_MICRO_USD || "5000");
 
-      if (request.method === "POST" && url.pathname === "/v1/balance") {
-        const body = (await request.json()) as BalanceRequest;
-        const result = await executeBalanceFrame(env, body);
-        return jsonResponse(result, 200);
-      }
+      const query = tenantId
+        ? env.FPP_LEDGER.prepare(
+            "SELECT tenant_id, billing_period, verified_calls, verified_legs, updated_at FROM billing_metering_ledger WHERE tenant_id = ?1 AND billing_period = ?2"
+          ).bind(tenantId, period)
+        : env.FPP_LEDGER.prepare(
+            "SELECT tenant_id, billing_period, verified_calls, verified_legs, updated_at FROM billing_metering_ledger WHERE billing_period = ?1"
+          ).bind(period);
 
-      if (request.method === "POST" && url.pathname === "/mcp") {
-        const rpc = (await request.json()) as {
-          jsonrpc: "2.0";
-          id: string | number | null;
-          method: string;
-          params?: Record<string, unknown>;
+      const rows = await query.all<{
+        tenant_id: string;
+        billing_period: string;
+        verified_calls: number;
+        verified_legs: number;
+        updated_at: string;
+      }>();
+
+      const items = (rows.results || []).map((r) => {
+        const feeMicroUsd = BigInt(r.verified_calls) * unitMicroUsd;
+        const feeCents = roundHalfEvenRational(feeMicroUsd, 10000n);
+        return {
+          tenantId: r.tenant_id,
+          billingPeriod: r.billing_period,
+          verifiedCalls: r.verified_calls,
+          verifiedLegs: r.verified_legs,
+          feeCents: feeCents.toString(),
+          feeUsd: formatMinorToDecimal(feeCents, 2),
+          updatedAt: r.updated_at,
         };
+      });
 
-        if (rpc.method === "initialize") {
-          return jsonResponse({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: {
-              protocolVersion: "2024-11-05",
-              serverInfo: { name: "fpp-clearing-bridge", version: "8.0.0" },
-              capabilities: { tools: {} },
-            },
-          });
+      if (format === "csv") {
+        const lines = [
+          "JournalNo,JournalDate,AccountName,Debits,Credits,Description,Name",
+        ];
+        const journalDate = `${period}-28`;
+        for (const item of items) {
+          const jNo = `FPP-${item.billingPeriod}-${item.tenantId}`;
+          const desc = `Deterministic Clearing Bridge (${item.verifiedCalls} frames / ${item.verifiedLegs} legs) - ${DOCKET_ID}`;
+          lines.push(
+            `"${jNo}","${journalDate}","Automated Clearing & Reconciliation Fee","${item.feeUsd}","","${desc}","Direct Access Technologies LLC"`
+          );
+          lines.push(
+            `"${jNo}","${journalDate}","Accounts Payable","","${item.feeUsd}","${desc}","Direct Access Technologies LLC"`
+          );
         }
+        return new Response(lines.join("\n"), {
+          status: 200,
+          headers: {
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Disposition": `attachment; filename="qboa_fpp_billing_${period}.csv"`,
+          },
+        });
+      }
 
-        if (rpc.method === "tools/list") {
-          return jsonResponse({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: {
-              tools: [
-                {
-                  name: "balance_ledger_frame",
-                  description:
-                    "Deterministically balances multi-leg financial amounts using zero-float integer math, a non-negative per-tenant micro-unit parity register, and FRE 902(14) SHA-256 provenance.",
-                  inputSchema: {
-                    type: "object",
-                    required: ["tenantId", "legs"],
-                    properties: {
-                      tenantId: { type: "string" },
-                      batchId: { type: "string" },
-                      currency: { type: "string", default: "USD" },
-                      scale: { type: "integer", default: 2 },
-                      legs: {
-                        type: "array",
-                        items: {
-                          type: "object",
-                          required: ["id", "rawDecimal"],
-                          properties: {
-                            id: { type: "string" },
-                            rawDecimal: { type: "string" },
-                          },
+      return jsonResponse({ docket: DOCKET_ID, entity: ENTITY_ID, period, items });
+    }
+
+    if (request.method === "POST" && url.pathname === "/v1/balance") {
+      const body = (await request.json()) as BalanceRequest;
+      const result = await executeBalanceFrame(env, body);
+      return jsonResponse(result, 200);
+    }
+
+    if (request.method === "POST" && url.pathname === "/mcp") {
+      const rpc = (await request.json()) as {
+        jsonrpc: "2.0";
+        id: string | number | null;
+        method: string;
+        params?: Record<string, unknown>;
+      };
+
+      if (rpc.method === "initialize") {
+        return jsonResponse({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            protocolVersion: "2024-11-05",
+            serverInfo: { name: "fpp-clearing-bridge", version: "8.0.0" },
+            capabilities: { tools: {} },
+          },
+        });
+      }
+
+      if (rpc.method === "tools/list") {
+        return jsonResponse({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            tools: [
+              {
+                name: "balance_ledger_frame",
+                description:
+                  "Eliminates multi-leg payout rounding drift and sub-cent penny variance across marketplace splits, Stripe Connect payouts, and QuickBooks Online reconciliation using zero-float integer math, non-negative parity carryover, and FRE 902(14) SHA-256 audit proofs.",
+                inputSchema: {
+                  type: "object",
+                  required: ["tenantId", "legs"],
+                  properties: {
+                    tenantId: { type: "string" },
+                    batchId: { type: "string" },
+                    currency: { type: "string", default: "USD" },
+                    scale: { type: "integer", default: 2 },
+                    legs: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        required: ["id", "rawDecimal"],
+                        properties: {
+                          id: { type: "string" },
+                          rawDecimal: { type: "string" },
                         },
                       },
                     },
                   },
                 },
-              ],
-            },
-          });
-        }
-
-        if (rpc.method === "tools/call") {
-          const params = rpc.params as { name?: string; arguments?: BalanceRequest } | undefined;
-          if (params?.name !== "balance_ledger_frame" || !params.arguments) {
-            return jsonResponse({
-              jsonrpc: "2.0",
-              id: rpc.id,
-              error: { code: -32602, message: "Unknown tool or missing arguments" },
-            });
-          }
-          const result = await executeBalanceFrame(env, params.arguments);
-          return jsonResponse({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: {
-              content: [{ type: "text", text: JSON.stringify(result) }],
-            },
-          });
-        }
-
-        return jsonResponse({
-          jsonrpc: "2.0",
-          id: rpc.id,
-          error: { code: -32601, message: `Method not found: ${rpc.method}` },
+              },
+            ],
+          },
         });
       }
 
-      return jsonResponse({ error: "Route not found" }, 404);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Internal clearing error";
-      return jsonResponse({ error: message }, 400);
+      if (rpc.method === "tools/call") {
+        const params = rpc.params as { name?: string; arguments?: BalanceRequest } | undefined;
+        if (params?.name !== "balance_ledger_frame" || !params.arguments) {
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            error: { code: -32602, message: "Unknown tool or missing arguments" },
+          });
+        }
+        const result = await executeBalanceFrame(env, params.arguments);
+        return jsonResponse({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(result) }],
+          },
+        });
+      }
+
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id: rpc.id,
+        error: { code: -32601, message: `Method not found: ${rpc.method}` },
+      });
     }
+
+    return jsonResponse({ error: "Route not found" }, 404);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Internal clearing error";
+    return jsonResponse({ error: message }, 400);
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const response = await handleInnerFetch(request, env);
+    return applySecurityHeaders(response);
   },
 };

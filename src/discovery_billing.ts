@@ -10,14 +10,23 @@ const STRIPE_CHECKOUT_LINKS = {
   prepaid_api_credits: "https://buy.stripe.com/bJe00idyy50I4Tb1FZeEo04"
 };
 
-function jsonResponse(payload: unknown, status = 200): Response {
+const MAX_PAYLOAD_BYTES = 65536;
+
+const NO_STORE_HEADERS: Record<string, string> = {
+  "Referrer-Policy": "no-referrer",
+  "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+  "Pragma": "no-cache"
+};
+
+function jsonResponse(payload: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(payload, null, 2), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, Stripe-Signature"
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, Stripe-Signature, Mcp-Method, Mcp-Name",
+      ...extraHeaders
     }
   });
 }
@@ -29,13 +38,39 @@ async function sha256Hex(input: string): Promise<string> {
     .join("");
 }
 
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function readBodyWithLimit(request: Request, maxBytes = MAX_PAYLOAD_BYTES): Promise<{ tooLarge: boolean; rawText: string }> {
+  const contentLength = request.headers.get("Content-Length");
+  if (contentLength !== null) {
+    const parsedLen = Number(contentLength);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      return { tooLarge: true, rawText: "" };
+    }
+  }
+  const buf = await request.arrayBuffer();
+  if (buf.byteLength > maxBytes) {
+    return { tooLarge: true, rawText: "" };
+  }
+  return { tooLarge: false, rawText: new TextDecoder().decode(buf) };
+}
+
 async function verifyStripeSignature(rawBody: string, sigHeader: string, secret: string): Promise<boolean> {
   const parts = sigHeader.split(",").map((p) => p.trim());
   const timestampPart = parts.find((p) => p.startsWith("t="));
-  const v1Sigs = parts.filter((p) => p.startsWith("v1=")).map((p) => p.slice(3));
+  const v1Sigs = parts.filter((p) => p.startsWith("v1=")).map((p) => p.slice(3).toLowerCase());
   if (!timestampPart || v1Sigs.length === 0) return false;
 
   const timestamp = timestampPart.slice(2);
+  if (!/^\d{9,12}$/.test(timestamp)) return false;
+
   const ageSeconds = Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp));
   if (!Number.isFinite(ageSeconds) || ageSeconds > 300) return false;
 
@@ -52,14 +87,7 @@ async function verifyStripeSignature(rawBody: string, sigHeader: string, secret:
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 
-  return v1Sigs.some((candidate) => {
-    if (candidate.length !== expectedHex.length) return false;
-    let diff = 0;
-    for (let i = 0; i < expectedHex.length; i++) {
-      diff |= candidate.charCodeAt(i) ^ expectedHex.charCodeAt(i);
-    }
-    return diff === 0;
-  });
+  return v1Sigs.some((candidate) => timingSafeEqualHex(candidate, expectedHex));
 }
 
 export async function handlePublicDiscoveryAndWebhook(request: Request, env: BillingEnv): Promise<Response | Request> {
@@ -72,7 +100,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       headers: {
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization, Stripe-Signature"
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, Stripe-Signature, Mcp-Method, Mcp-Name"
       }
     });
   }
@@ -106,13 +134,14 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       billing: {
         unitPriceMicroUsd: Number(env.UNIT_PRICE_MICRO_USD || "5000"),
         checkoutLinks: STRIPE_CHECKOUT_LINKS,
+        browserHandoffEndpoint: "https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}",
         keyClaimEndpoint: "https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}",
         webhookEndpoint: "https://api.directaccessadvisory.com/v1/billing/webhook"
       },
       tools: [
         {
           name: "balance_ledger_frame",
-          description: "Clears unrounded decimal multi-leg splits into exact minor units using non-negative parity registers and seals an immutable FRE 902(14) SHA-256 provenance record."
+          description: "Eliminates multi-leg payout rounding drift and sub-cent penny variance across marketplace splits, Stripe Connect payouts, and QuickBooks Online reconciliation using zero-float integer math, non-negative parity carryover, and FRE 902(14) SHA-256 audit proofs."
         }
       ]
     });
@@ -133,7 +162,8 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         "/v1/balance": { post: { summary: "Clear multi-leg decimal frame with non-negative parity carryover and FRE 902(14) SHA-256 seal", security: [{ bearerAuth: [] }] } },
         "/mcp": { post: { summary: "JSON-RPC 2.0 MCP transport exposing balance_ledger_frame", security: [{ bearerAuth: [] }] } },
         "/v1/verify/{hash}": { get: { summary: "Zero-auth public FRE 902(14) cryptographic audit verification" } },
-        "/v1/billing/claim": { get: { summary: "One-time retrieval of provisioned dat_live_* API key by Stripe Checkout session_id" } }
+        "/v1/billing/claim": { get: { summary: "One-time retrieval of provisioned dat_live_* API key by Stripe Checkout session_id" } },
+        "/v1/billing/success": { get: { summary: "One-click browser key retrieval and drop-in mcp.json configuration handoff" } }
       }
     });
   }
@@ -150,7 +180,8 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       "- REST Clearing Endpoint: POST https://api.directaccessadvisory.com/v1/balance",
       "- Public FRE 902(14) Audit Verifier: GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}",
       `- Automated Stripe Onboarding: Prepaid API Credits (${STRIPE_CHECKOUT_LINKS.prepaid_api_credits})`,
-      "- One-Time Key Claim: GET https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}"
+      "- Browser Handoff & mcp.json Config: GET https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}",
+      "- One-Time JSON Key Claim: GET https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}"
     ].join("\n");
     return new Response(llmsTxt, {
       status: 200,
@@ -158,11 +189,104 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     });
   }
 
+  // 3b. One-Click Browser Key & mcp.json Handoff Page (GET /v1/billing/success?session_id=cs_...)
+  if (request.method === "GET" && path === "/v1/billing/success") {
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CMSI-FPP Clearing Bridge — API Key Provisioned</title>
+  <style>
+    body { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #0b0f17; color: #e2e8f0; max-width: 780px; margin: 40px auto; padding: 0 20px; line-height: 1.5; }
+    .card { background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 24px; margin-bottom: 20px; }
+    h1 { font-size: 18px; color: #38bdf8; margin-top: 0; }
+    pre { background: #030712; border: 1px solid #1f2937; padding: 14px; border-radius: 6px; overflow-x: auto; font-size: 13px; color: #a7f3d0; }
+    button { background: #0284c7; color: #fff; border: none; border-radius: 6px; padding: 10px 16px; font-family: inherit; font-weight: 600; cursor: pointer; margin-right: 10px; }
+    button:hover { background: #0369a1; }
+    .meta { color: #94a3b8; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>CMSI-FPP Autonomous DI Clearing Bridge (DAT-IP-2026-FPP-08-REV2)</h1>
+    <p class="meta">Direct Access Technologies LLC | CAGE: 26UM9 | UEI: QLPEB23M93L5</p>
+    <p id="status">Claiming one-time API key from Checkout session...</p>
+    <div id="result" style="display:none;">
+      <p><strong>Tenant ID:</strong> <span id="tenant"></span> | <strong>Credited Micro-Units:</strong> <span id="credits"></span></p>
+      <p><strong>Bearer API Key (shown once — save now):</strong></p>
+      <pre id="apikey"></pre>
+      <button id="copyKeyBtn" type="button">Copy Bearer Key</button>
+      <p style="margin-top:20px;"><strong>Drop-In <code>mcp.json</code> Configuration (Cursor / Windsurf / Cline / Claude):</strong></p>
+      <pre id="mcpjson"></pre>
+      <button id="copyMcpBtn" type="button">Copy mcp.json</button>
+    </div>
+  </div>
+  <script>
+    document.getElementById("copyKeyBtn").addEventListener("click", () => {
+      navigator.clipboard.writeText(document.getElementById("apikey").textContent || "");
+    });
+    document.getElementById("copyMcpBtn").addEventListener("click", () => {
+      navigator.clipboard.writeText(document.getElementById("mcpjson").textContent || "");
+    });
+    (async () => {
+      const params = new URLSearchParams(window.location.search);
+      const sid = (params.get("session_id") || "").trim();
+      if (sid && window.history && window.history.replaceState) {
+        window.history.replaceState({}, "", "/v1/billing/success");
+      }
+      const statusEl = document.getElementById("status");
+      if (!sid) {
+        statusEl.textContent = "Missing ?session_id=cs_... query parameter.";
+        return;
+      }
+      try {
+        const res = await fetch("/v1/billing/claim?session_id=" + encodeURIComponent(sid), {
+          cache: "no-store",
+          referrerPolicy: "no-referrer"
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          statusEl.textContent = "Claim status (" + res.status + "): " + (data.error || "Unable to claim key.");
+          return;
+        }
+        statusEl.textContent = "Provisioned and active. Plaintext key purged from server storage.";
+        document.getElementById("tenant").textContent = String(data.tenantId || "");
+        document.getElementById("credits").textContent = String(data.creditedMicroUnits || "");
+        document.getElementById("apikey").textContent = String(data.apiKey || "");
+        document.getElementById("mcpjson").textContent = JSON.stringify({
+          mcpServers: {
+            "fpp-clearing-bridge": {
+              url: "https://api.directaccessadvisory.com/mcp",
+              headers: {
+                Authorization: "Bearer " + String(data.apiKey || "")
+              }
+            }
+          }
+        }, null, 2);
+        document.getElementById("result").style.display = "block";
+      } catch (err) {
+        statusEl.textContent = "Network error claiming key: " + (err && err.message ? err.message : "unknown");
+      }
+    })();
+  </script>
+</body>
+</html>`;
+    return new Response(html, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy": "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ...NO_STORE_HEADERS
+      }
+    });
+  }
+
   // 4. One-Time Self-Serve API Key Claim (GET /v1/billing/claim?session_id=cs_...)
   if (request.method === "GET" && path === "/v1/billing/claim") {
     const sessionId = (url.searchParams.get("session_id") || "").trim();
-    if (!sessionId || !sessionId.startsWith("cs_")) {
-      return jsonResponse({ error: "Valid Stripe Checkout session_id (cs_...) required" }, 400);
+    if (!/^cs_[a-zA-Z0-9_]{8,128}$/.test(sessionId)) {
+      return jsonResponse({ error: "Valid Stripe Checkout session_id (cs_...) required" }, 400, NO_STORE_HEADERS);
     }
 
     const claim = await env.FPP_LEDGER.prepare(
@@ -175,14 +299,14 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     }>();
 
     if (!claim) {
-      return jsonResponse({ error: "Checkout session not found or webhook still processing" }, 404);
+      return jsonResponse({ error: "Checkout session not found or webhook still processing" }, 404, NO_STORE_HEADERS);
     }
     if (claim.claimed_at || claim.raw_api_key === "[CLAIMED]") {
       return jsonResponse({
         error: "API key for this Checkout session was already claimed once. Contact kyle@directaccessadvisory.com for key rotation.",
         tenantId: claim.tenant_id,
         claimedAt: claim.claimed_at
-      }, 410);
+      }, 410, NO_STORE_HEADERS);
     }
 
     const nowIso = new Date().toISOString();
@@ -198,7 +322,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       mcpEndpoint: "https://api.directaccessadvisory.com/mcp",
       restEndpoint: "https://api.directaccessadvisory.com/v1/balance",
       notice: "Store this API key securely now; plaintext claim record has been permanently purged."
-    }, 200);
+    }, 200, NO_STORE_HEADERS);
   }
 
   // 5. Stripe Webhook Receiver (POST /v1/billing/webhook)
@@ -206,14 +330,18 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     if (!env.STRIPE_WEBHOOK_SECRET) {
       return jsonResponse({ error: "STRIPE_WEBHOOK_SECRET not configured on Worker" }, 503);
     }
+    const bodyCheck = await readBodyWithLimit(request, MAX_PAYLOAD_BYTES);
+    if (bodyCheck.tooLarge) {
+      return jsonResponse({ error: "Payload Too Large: maximum webhook body size is 65536 bytes" }, 413);
+    }
+
     const sigHeader = request.headers.get("Stripe-Signature") || "";
-    const rawBody = await request.text();
-    const isValid = await verifyStripeSignature(rawBody, sigHeader, env.STRIPE_WEBHOOK_SECRET);
+    const isValid = await verifyStripeSignature(bodyCheck.rawText, sigHeader, env.STRIPE_WEBHOOK_SECRET);
     if (!isValid) {
       return jsonResponse({ error: "Invalid Stripe-Signature" }, 401);
     }
 
-    const event = JSON.parse(rawBody) as {
+    let event: {
       id: string;
       type: string;
       data?: {
@@ -221,10 +349,16 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           id?: string;
           amount_total?: number;
           customer_details?: { email?: string };
-          success_url?: string; metadata?: { tenant_id?: string; service?: string };
+          success_url?: string;
+          metadata?: { tenant_id?: string; service?: string };
         };
       };
     };
+    try {
+      event = JSON.parse(bodyCheck.rawText);
+    } catch {
+      return jsonResponse({ error: "Invalid JSON webhook payload" }, 400);
+    }
 
     const existing = await env.FPP_LEDGER.prepare(
       "SELECT event_id FROM processed_stripe_events WHERE event_id = ?1"
@@ -242,7 +376,9 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       const obj = event.data?.object || {};
       const isApiCheckout =
         obj.metadata?.service === "fpp-clearing-bridge" ||
-        (typeof obj.success_url === "string" && obj.success_url.includes("api.directaccessadvisory.com/v1/billing/claim"));
+        (typeof obj.success_url === "string" &&
+          (obj.success_url.includes("api.directaccessadvisory.com/v1/billing/claim") ||
+            obj.success_url.includes("api.directaccessadvisory.com/v1/billing/success")));
       if (!isApiCheckout) {
         return jsonResponse({ received: true, skippedNonApiCheckout: true, eventId: event.id }, 200);
       }
@@ -283,28 +419,79 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     return request;
   }
 
-  // 6b. Unauthenticated MCP discovery handshake (initialize, notifications/initialized, tools/list, ping)
-  if (request.method === "POST" && path === "/mcp") {
+  // Enforce 64 KB body cap on POST /mcp and POST /v1/balance prior to JSON parsing
+  let bufferedBodyText: string | null = null;
+  if (request.method === "POST" && (path === "/mcp" || path === "/v1/balance")) {
+    const bodyCheck = await readBodyWithLimit(request, MAX_PAYLOAD_BYTES);
+    if (bodyCheck.tooLarge) {
+      return jsonResponse({ error: "Payload Too Large: maximum JSON body size is 65536 bytes" }, 413);
+    }
+    bufferedBodyText = bodyCheck.rawText;
+  }
+
+  // 6b. Unauthenticated MCP discovery handshake + Mcp-Method/Mcp-Name header parity validation
+  if (request.method === "POST" && path === "/mcp" && bufferedBodyText !== null) {
+    let rpc: { id?: string | number | null; method?: string; params?: { name?: string } };
     try {
-      const rpc = (await request.clone().json()) as { id?: string | number | null; method?: string };
-      if (rpc?.method === "notifications/initialized") {
-        return new Response(null, {
-          status: 202,
-          headers: { "Access-Control-Allow-Origin": "*" }
-        });
-      }
-      if (rpc?.method === "ping") {
-        return jsonResponse({ jsonrpc: "2.0", id: rpc.id ?? null, result: {} }, 200);
-      }
-      if (rpc?.method === "initialize" || rpc?.method === "tools/list") {
-        const discoveryHeaders = new Headers(request.headers);
-        discoveryHeaders.set("Authorization", `Bearer ${env.API_SHARED_KEY}`);
-        return new Request(request, { headers: discoveryHeaders });
-      }
+      rpc = JSON.parse(bufferedBodyText);
     } catch {
-      // Fall through to Bearer auth gate on malformed JSON
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error: invalid JSON-RPC payload" }
+      }, 400);
+    }
+
+    const mcpMethodHeader = request.headers.get("Mcp-Method");
+    if (mcpMethodHeader && mcpMethodHeader.trim() !== (rpc?.method || "")) {
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id: rpc?.id ?? null,
+        error: { code: -32600, message: "Invalid Request: Mcp-Method header mismatch with JSON-RPC method" }
+      }, 400);
+    }
+
+    if (rpc?.method === "tools/call") {
+      const mcpNameHeader = request.headers.get("Mcp-Name");
+      if (mcpNameHeader && mcpNameHeader.trim() !== (rpc?.params?.name || "")) {
+        return jsonResponse({
+          jsonrpc: "2.0",
+          id: rpc?.id ?? null,
+          error: { code: -32600, message: "Invalid Request: Mcp-Name header mismatch with tool name" }
+        }, 400);
+      }
+    }
+
+    if (rpc?.method === "notifications/initialized") {
+      return new Response(null, {
+        status: 202,
+        headers: { "Access-Control-Allow-Origin": "*" }
+      });
+    }
+    if (rpc?.method === "ping") {
+      return jsonResponse({ jsonrpc: "2.0", id: rpc.id ?? null, result: {} }, 200);
+    }
+    if (rpc?.method === "initialize" || rpc?.method === "tools/list") {
+      const discoveryHeaders = new Headers(request.headers);
+      discoveryHeaders.set("Authorization", `Bearer ${env.API_SHARED_KEY}`);
+      return new Request(request.url, {
+        method: "POST",
+        headers: discoveryHeaders,
+        body: bufferedBodyText
+      });
     }
   }
+
+  const rebuildForwardedRequest = (headers: Headers): Request => {
+    if (bufferedBodyText !== null) {
+      return new Request(request.url, {
+        method: request.method,
+        headers,
+        body: bufferedBodyText
+      });
+    }
+    return new Request(request, { headers });
+  };
 
   // 7. Authenticate & meter self-serve dat_live_* keys transparently
   const authHeader = request.headers.get("Authorization") || "";
@@ -318,11 +505,20 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     }, 401);
   }
 
-  if (token === env.API_SHARED_KEY) {
-    return request;
+  if (env.API_SHARED_KEY) {
+    const [tokenDigest, masterDigest] = await Promise.all([
+      sha256Hex(token),
+      sha256Hex(env.API_SHARED_KEY)
+    ]);
+    if (timingSafeEqualHex(tokenDigest, masterDigest)) {
+      return rebuildForwardedRequest(new Headers(request.headers));
+    }
   }
 
   if (token.startsWith("dat_live_")) {
+    if (!/^dat_live_[a-zA-Z0-9_]{16,128}$/.test(token)) {
+      return jsonResponse({ error: "Unauthorized: Malformed tenant API key" }, 401);
+    }
     const keyHash = await sha256Hex(token);
     const row = await env.FPP_LEDGER.prepare(
       "SELECT tenant_id, credit_micro_units, status FROM tenant_api_keys WHERE key_hash = ?1"
@@ -350,7 +546,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     const forwardedHeaders = new Headers(request.headers);
     forwardedHeaders.set("Authorization", `Bearer ${env.API_SHARED_KEY}`);
     forwardedHeaders.set("X-FPP-Authenticated-Tenant", row.tenant_id);
-    return new Request(request, { headers: forwardedHeaders });
+    return rebuildForwardedRequest(forwardedHeaders);
   }
 
   return jsonResponse({
