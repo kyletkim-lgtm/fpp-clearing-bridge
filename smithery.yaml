@@ -1,0 +1,12 @@
+startCommand:
+  type: http
+  url: https://api.directaccessadvisory.com/mcp
+  configSchema:
+    type: object
+    required:
+      - apiKey
+    properties:
+      apiKey:
+        type: string
+        title: Direct Access Technologies LLC Clearing Bridge Bearer Key
+        description: Provisioned automatically via https://buy.stripe.com/bJe00idyy50I4Tb1FZeEo04 and claimed at https://api.directaccessadvisory.com/v1/billing/claim

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "com.directaccessadvisory/fpp-clearing-bridge",
+  "description": "CMSI-FPP Zero-Custody Deterministic Multi-Leg Ledger Clearing & FRE 902(14) Attestation Engine (Docket: DAT-IP-2026-FPP-08-REV2 | CAGE: 26UM9 | UEI: QLPEB23M93L5).",
+  "status": "active",
+  "version": "8.0.0",
+  "websiteUrl": "https://directaccessadvisory.com",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://api.directaccessadvisory.com/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer dat_live_* API key provisioned via https://buy.stripe.com/bJe00idyy50I4Tb1FZeEo04 and claimed at https://api.directaccessadvisory.com/v1/billing/claim",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

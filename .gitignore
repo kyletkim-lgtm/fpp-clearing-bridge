@@ -1,0 +1,13 @@
+.dev.vars
+.env
+.env.*
+node_modules/
+.wrangler/
+dist/
+__pycache__/
+out_qboa/
+client_batches.csv
+mcp_config.json
+*.log
+*.pem
+*.key
