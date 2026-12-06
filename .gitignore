@@ -12,3 +12,4 @@ mcp_config.json
 *.pem
 *.key
 *.bak
+*.hex
