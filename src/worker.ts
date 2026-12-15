@@ -681,7 +681,7 @@ async function handleInnerFetch(request: Request, env: Env): Promise<Response> {
         "X-Frame-Options": "DENY",
         "Referrer-Policy": "no-referrer",
         "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
-        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0, no-transform"
       },
     });
   }
