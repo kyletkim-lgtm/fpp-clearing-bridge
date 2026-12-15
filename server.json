@@ -1,10 +1,22 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "com.directaccessadvisory/fpp-clearing-bridge",
+  "title": "FPP Autonomous DI Clearing Bridge",
   "description": "Zero-custody deterministic ledger clearing & FRE 902(14) attestation (DAT-IP-2026-FPP-08-REV2)",
   "status": "active",
-  "version": "8.0.0",
+  "version": "8.1.0",
   "websiteUrl": "https://directaccessadvisory.com",
+  "repository": {
+    "url": "https://github.com/kyletkim-lgtm/p4t-frontend",
+    "source": "github"
+  },
+  "icons": [
+    {
+      "src": "https://api.directaccessadvisory.com/icon.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"]
+    }
+  ],
   "remotes": [
     {
       "type": "streamable-http",

@@ -105,6 +105,19 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     });
   }
 
+  // 0. Hosted square SVG icon for MCP Registry & agent directories
+  if (request.method === "GET" && path === "/icon.svg") {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128"><rect width="128" height="128" rx="24" fill="#0B0F17"/><circle cx="64" cy="64" r="44" fill="none" stroke="#38BDF8" stroke-width="6"/><polygon points="64,24 98,84 30,84" fill="none" stroke="#34D399" stroke-width="5"/><circle cx="64" cy="64" r="8" fill="#38BDF8"/></svg>`;
+    return new Response(svg, {
+      status: 200,
+      headers: { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*" }
+    });
+  }
+  // 0b. Public front-door console (GET /) passthrough to worker.ts CONSOLE_HTML
+  if (request.method === "GET" && path === "/") {
+    return request;
+  }
+
   // 1. Machine-readable MCP discovery manifest
   if (request.method === "GET" && (path === "/.well-known/mcp.json" || path === "/.well-known/mcp/server-card.json")) {
     return jsonResponse({
@@ -113,7 +126,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       protocolVersion: "2025-06-18",
       serverInfo: {
         name: "fpp-clearing-bridge",
-        version: "8.0.0",
+        version: "8.1.0",
         description: "CMSI-FPP Zero-Custody Deterministic Multi-Leg Ledger Clearing & FRE 902(14) Attestation Engine (Docket: DAT-IP-2026-FPP-08-REV2)",
         provider: {
           name: "Direct Access Technologies LLC",
@@ -136,12 +149,33 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         checkoutLinks: STRIPE_CHECKOUT_LINKS,
         browserHandoffEndpoint: "https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}",
         keyClaimEndpoint: "https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}",
-        webhookEndpoint: "https://api.directaccessadvisory.com/v1/billing/webhook"
+        webhookEndpoint: "https://api.directaccessadvisory.com/v1/billing/webhook",
+        atomicSessionStatusEndpoint: "https://directaccessadvisory.com/api/v1/fpp/session?batch_id={BATCH_ID}",
+        checkoutRefreshEndpoint: "https://directaccessadvisory.com/api/v1/fpp/checkout/refresh"
+      },
+      solverNodes: {
+        node1_atomicFinancialEdi: "balance_ledger_frame",
+        node2_cmsiFppWireCompaction: "pack_cmsi_fpp_frame",
+        node3_met13VolumetricLattice: "compute_met13_lattice",
+        node4_defenseSurvivabilityHub: "https://directaccessadvisory.com/mitre-hub",
+        node5_fre902_14ProvenanceSeal: "attest_fre_902_14"
       },
       tools: [
         {
           name: "balance_ledger_frame",
-          description: "Eliminates multi-leg payout rounding drift and sub-cent penny variance across marketplace splits, Stripe Connect payouts, and QuickBooks Online reconciliation using zero-float integer math, non-negative parity carryover, and FRE 902(14) SHA-256 audit proofs."
+          description: "Node 1 (Atomic Financial EDI): Zero-float multi-leg payout rounding & non-negative parity carryover clearing with FRE 902(14) SHA-256 audit proofs."
+        },
+        {
+          name: "pack_cmsi_fpp_frame",
+          description: "Node 2 (CMSI-FPP Wire Compaction): Deterministic 32-byte Little-Endian micro-header (Magic=0x434D5349, Ver=0x0008) and Q1.15 / UQ1.7 telemetry frame encoder."
+        },
+        {
+          name: "compute_met13_lattice",
+          description: "Node 3 (Volumetric Spatial Geometry): Deterministic MET-13 / Golden Ratio (phi) 13-node icosahedral lattice & bounding-tensor solver."
+        },
+        {
+          name: "attest_fre_902_14",
+          description: "Node 5 (FRE 902(14) Provenance): Standalone deterministic SHA-256 cryptographic timestamp & D1 ledger seal verifiable via /v1/verify/{hash}."
         }
       ]
     });
@@ -153,7 +187,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       openapi: "3.1.0",
       info: {
         title: "CMSI-FPP Autonomous DI Clearing Bridge",
-        version: "8.0.0",
+        version: "8.1.0",
         description: "Zero-custody deterministic ledger clearing and FRE 902(14) cryptographic provenance API operated by Direct Access Technologies LLC (CAGE: 26UM9 | UEI: QLPEB23M93L5).",
         contact: { email: "kyle@directaccessadvisory.com", url: "https://directaccessadvisory.com" }
       },
@@ -176,12 +210,13 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       "",
       "- Custody Model: Strictly zero-custody mathematical clearing and cryptographic attestation. Client principal funds never pass through Direct Access Technologies LLC.",
       "- Evidentiary Standard: FRE 902(14) SHA-256 provenance + 32-byte Little-Endian micro-header (Magic=0x434D5349, Ver=0x0008).",
-      "- MCP Endpoint: https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json)",
+      "- MCP Endpoint: https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json | Version: 8.1.0)\n- Solver Node 1 (Atomic Financial EDI): MCP tool `balance_ledger_frame` & POST https://api.directaccessadvisory.com/v1/balance\n- Solver Node 2 (CMSI-FPP Wire Compaction): MCP tool `pack_cmsi_fpp_frame` (32-byte LE header Magic=0x434D5349, Ver=0x0008, Q1.15/UQ1.7)\n- Solver Node 3 (MET-13 Volumetric Lattice): MCP tool `compute_met13_lattice` (13-node phi-scaled spatial geometry & bounding tensor)\n- Solver Node 4 (Defense Survivability & Passive Sensing): https://directaccessadvisory.com/mitre-hub (ARGIVE, TRIFOIL-ALS, THERM-ALCHEMY)\n- Solver Node 5 (FRE 902(14) Provenance Seal): MCP tool `attest_fre_902_14` & GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}",
       "- REST Clearing Endpoint: POST https://api.directaccessadvisory.com/v1/balance",
       "- Public FRE 902(14) Audit Verifier: GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}",
       `- Automated Stripe Onboarding: Prepaid API Credits (${STRIPE_CHECKOUT_LINKS.prepaid_api_credits})`,
       "- Browser Handoff & mcp.json Config: GET https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}",
-      "- One-Time JSON Key Claim: GET https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}"
+      "- One-Time JSON Key Claim: GET https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}",
+      "- Atomic Batch Checkout Refresh (7-Day Window): POST https://directaccessadvisory.com/api/v1/fpp/checkout/refresh (X-Principal-Token required)"
     ].join("\n");
     return new Response(llmsTxt, {
       status: 200,

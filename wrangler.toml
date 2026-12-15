@@ -6,7 +6,7 @@ preview_urls = false
 
 routes = [
   { pattern = "api.directaccessadvisory.com", custom_domain = true },
-  { pattern = "directaccessadvisory.com/.well-known/mcp.json", zone_name = "directaccessadvisory.com" }
+  { pattern = "directaccessadvisory.com/.well-known/mcp.json*", zone_name = "directaccessadvisory.com" }
 ]
 
 [vars]

@@ -332,6 +332,225 @@ async function executeBalanceFrame(
   };
 }
 
+function executePackCmsiFppFrame(args: {
+  mode?: number;
+  scale?: number;
+  encoding?: string;
+  values: number[];
+}) {
+  if (!Array.isArray(args.values) || args.values.length === 0 || args.values.length > 2048) {
+    throw new Error("values array must contain between 1 and 2048 numeric samples");
+  }
+  const mode = args.mode ?? MODE_MICRO_PARITY_BRIDGE;
+  if (!Number.isInteger(mode) || mode < 0 || mode > 255) {
+    throw new Error("mode must be an integer between 0 and 255");
+  }
+  const scale = args.scale ?? 2;
+  if (!Number.isInteger(scale) || scale < 0 || scale > 8) {
+    throw new Error("scale must be an integer between 0 and 8");
+  }
+  const encoding = (args.encoding || "Q1.15").trim().toUpperCase();
+  if (encoding !== "Q1.15" && encoding !== "UQ1.7") {
+    throw new Error("encoding must be 'Q1.15' or 'UQ1.7'");
+  }
+
+  const packedBytes = encoding === "Q1.15"
+    ? new Uint8Array(args.values.length * 2)
+    : new Uint8Array(args.values.length);
+  const packView = new DataView(packedBytes.buffer);
+  let sumFixed = 0n;
+
+  for (let i = 0; i < args.values.length; i++) {
+    const v = Number(args.values[i]);
+    if (!Number.isFinite(v)) throw new Error(`Invalid numeric value at index ${i}`);
+    if (encoding === "Q1.15") {
+      const clamped = Math.max(-1.0, Math.min(32767 / 32768, v));
+      const q = Math.round(clamped * 32768);
+      const i16 = Math.max(-32768, Math.min(32767, q));
+      packView.setInt16(i * 2, i16, true);
+      sumFixed += BigInt(i16);
+    } else {
+      const clamped = Math.max(0.0, Math.min(255 / 128, v));
+      const uq = Math.round(clamped * 128);
+      const u8 = Math.max(0, Math.min(255, uq));
+      packView.setUint8(i, u8);
+      sumFixed += BigInt(u8);
+    }
+  }
+
+  const headerBuf = new ArrayBuffer(32);
+  const hView = new DataView(headerBuf);
+  hView.setUint32(0, FPP_MAGIC, true);
+  hView.setUint16(4, FPP_VERSION, true);
+  hView.setUint8(6, mode);
+  hView.setUint8(7, scale);
+  hView.setUint32(8, args.values.length, true);
+  hView.setBigInt64(12, sumFixed, true);
+  hView.setBigInt64(20, 0n, true);
+  hView.setUint32(28, packedBytes.length, true);
+
+  const headerBytes = new Uint8Array(headerBuf);
+  const headerHex = bytesToHex(headerBytes);
+  const payloadHex = bytesToHex(packedBytes);
+  const rawFloatBytes = args.values.length * 8;
+  const wireBytes = 32 + packedBytes.length;
+
+  return {
+    docket: DOCKET_ID,
+    entity: ENTITY_ID,
+    solverNode: "NODE_2_CMSI_FPP_WIRE_COMPACTION",
+    magicHex: "0x434D5349",
+    versionHex: "0x0008",
+    mode,
+    scale,
+    encoding,
+    sampleCount: args.values.length,
+    rawFloat64Bytes: rawFloatBytes,
+    compactedWireBytes: wireBytes,
+    compressionRatio: Number((rawFloatBytes / wireBytes).toFixed(4)),
+    headerHex,
+    payloadHex,
+    frameHex: headerHex + payloadHex,
+  };
+}
+
+function executeComputeMet13Lattice(args: {
+  radius?: number;
+  phiOrder?: number;
+  center?: [number, number, number];
+}) {
+  const radius = args.radius ?? 1.0;
+  if (!Number.isFinite(radius) || radius <= 0 || radius > 1e6) {
+    throw new Error("radius must be a positive number <= 1000000");
+  }
+  const phiOrder = args.phiOrder ?? 1;
+  if (!Number.isInteger(phiOrder) || phiOrder < 0 || phiOrder > 12) {
+    throw new Error("phiOrder must be an integer between 0 and 12");
+  }
+  const center = Array.isArray(args.center) && args.center.length === 3
+    ? args.center.map((c) => Number(c))
+    : [0, 0, 0];
+  if (center.some((c) => !Number.isFinite(c))) {
+    throw new Error("center must be a 3-element numeric array [x, y, z]");
+  }
+
+  const PHI = (1 + Math.sqrt(5)) / 2;
+  const scaledR = radius * Math.pow(PHI, phiOrder);
+  const norm = Math.sqrt(1 + PHI * PHI);
+  const a = scaledR / norm;
+  const b = (scaledR * PHI) / norm;
+
+  const rawVertices: Array<[string, [number, number, number]]> = [
+    ["MET13-00-ORIGIN", [0, 0, 0]],
+    ["MET13-01", [0, a, b]],
+    ["MET13-02", [0, -a, b]],
+    ["MET13-03", [0, a, -b]],
+    ["MET13-04", [0, -a, -b]],
+    ["MET13-05", [a, b, 0]],
+    ["MET13-06", [-a, b, 0]],
+    ["MET13-07", [a, -b, 0]],
+    ["MET13-08", [-a, -b, 0]],
+    ["MET13-09", [b, 0, a]],
+    ["MET13-10", [-b, 0, a]],
+    ["MET13-11", [b, 0, -a]],
+    ["MET13-12", [-b, 0, -a]],
+  ];
+
+  const nodes = rawVertices.map(([id, [vx, vy, vz]], index) => ({
+    index,
+    id,
+    coordinates: [
+      Number((center[0] + vx).toFixed(8)),
+      Number((center[1] + vy).toFixed(8)),
+      Number((center[2] + vz).toFixed(8)),
+    ],
+  }));
+
+  return {
+    docket: DOCKET_ID,
+    entity: ENTITY_ID,
+    solverNode: "NODE_3_MET13_VOLUMETRIC_LATTICE",
+    phi: Number(PHI.toFixed(12)),
+    phiOrder,
+    baseRadius: radius,
+    effectiveRadius: Number(scaledR.toFixed(8)),
+    center,
+    boundingBox: {
+      min: [
+        Number((center[0] - b).toFixed(8)),
+        Number((center[1] - b).toFixed(8)),
+        Number((center[2] - b).toFixed(8)),
+      ],
+      max: [
+        Number((center[0] + b).toFixed(8)),
+        Number((center[1] + b).toFixed(8)),
+        Number((center[2] + b).toFixed(8)),
+      ],
+    },
+    nodeCount: nodes.length,
+    nodes,
+  };
+}
+
+async function executeAttestFre90214(
+  env: Env,
+  args: { tenantId: string; recordId?: string; canonicalPayload: string }
+) {
+  const tenantId = args.tenantId?.trim();
+  if (!tenantId) throw new Error("tenantId is required");
+  if (typeof args.canonicalPayload !== "string" || args.canonicalPayload.trim().length === 0) {
+    throw new Error("canonicalPayload must be a non-empty string");
+  }
+
+  const recordId = args.recordId?.trim() || `P4T-902-${crypto.randomUUID()}`;
+  const nowUtc = new Date().toISOString();
+  const envelope = JSON.stringify({
+    docket: DOCKET_ID,
+    entity: ENTITY_ID,
+    standard: "FRE_902_14",
+    tenantId,
+    recordId,
+    canonicalPayload: args.canonicalPayload,
+  });
+
+  const payloadBytes = new TextEncoder().encode(envelope);
+  const headerBuf = new ArrayBuffer(32);
+  const view = new DataView(headerBuf);
+  view.setUint32(0, FPP_MAGIC, true);
+  view.setUint16(4, FPP_VERSION, true);
+  view.setUint8(6, 0x09);
+  view.setUint8(7, 0);
+  view.setUint32(8, 0, true);
+  view.setBigInt64(12, 0n, true);
+  view.setBigInt64(20, 0n, true);
+  view.setUint32(28, payloadBytes.length, true);
+
+  const headerBytes = new Uint8Array(headerBuf);
+  const headerHex = bytesToHex(headerBytes);
+  const sha256Provenance = await computeSha256Hex(headerBytes, payloadBytes);
+
+  await env.FPP_LEDGER.prepare(
+    `INSERT INTO sealed_clearing_batches (
+       batch_id, tenant_id, currency, scale, leg_count,
+       settled_total_minor, prev_micro_units, released_minor, next_micro_units,
+       header_hex, sha256_provenance, created_at
+     ) VALUES (?1, ?2, 'ATTEST', 0, 0, '0', 0, '0', 0, ?3, ?4, ?5)
+     ON CONFLICT(batch_id) DO NOTHING`
+  ).bind(recordId, tenantId, headerHex, sha256Provenance, nowUtc).run();
+
+  return {
+    docket: DOCKET_ID,
+    entity: ENTITY_ID,
+    solverNode: "NODE_5_FRE_902_14_PROVENANCE_SEAL",
+    standard: "FRE 902(14) Certified Electronic Record",
+    tenantId,
+    recordId,
+    headerHex,
+    sha256Provenance,
+    publicVerifyUrl: `https://api.directaccessadvisory.com/v1/verify/${sha256Provenance}`,
+    timestampUtc: nowUtc,
+  };
+}
 function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -596,7 +815,7 @@ async function handleInnerFetch(request: Request, env: Env): Promise<Response> {
           id: rpc.id,
           result: {
             protocolVersion: "2024-11-05",
-            serverInfo: { name: "fpp-clearing-bridge", version: "8.0.0" },
+            serverInfo: { name: "fpp-clearing-bridge", version: "8.1.0" },
             capabilities: { tools: {} },
           },
         });
@@ -610,26 +829,174 @@ async function handleInnerFetch(request: Request, env: Env): Promise<Response> {
             tools: [
               {
                 name: "balance_ledger_frame",
+                title: "Balance Multi-Leg Ledger Frame (Node 1: Atomic Financial EDI)",
                 description:
                   "Eliminates multi-leg payout rounding drift and sub-cent penny variance across marketplace splits, Stripe Connect payouts, and QuickBooks Online reconciliation using zero-float integer math, non-negative parity carryover, and FRE 902(14) SHA-256 audit proofs.",
+                annotations: {
+                  title: "Balance Multi-Leg Ledger Frame",
+                  readOnlyHint: false,
+                  destructiveHint: false,
+                  idempotentHint: false,
+                  openWorldHint: false,
+                },
                 inputSchema: {
                   type: "object",
                   required: ["tenantId", "legs"],
                   properties: {
-                    tenantId: { type: "string" },
-                    batchId: { type: "string" },
-                    currency: { type: "string", default: "USD" },
-                    scale: { type: "integer", default: 2 },
+                    tenantId: {
+                      type: "string",
+                      description: "Unique tenant or merchant identifier whose cross-batch micro-unit parity register is maintained (e.g., 'TENANT-DEMO-01').",
+                    },
+                    batchId: {
+                      type: "string",
+                      description: "Optional audit batch identifier (auto-generated as 'FPP-<UUID>' if omitted).",
+                    },
+                    currency: {
+                      type: "string",
+                      default: "USD",
+                      description: "Three-letter ISO-4217 currency code for the clearing frame (defaults to 'USD').",
+                    },
+                    scale: {
+                      type: "integer",
+                      default: 2,
+                      minimum: 0,
+                      maximum: 8,
+                      description: "Number of minor decimal places for settlement rounding, from 0 to 8 (defaults to 2 for cents).",
+                    },
                     legs: {
                       type: "array",
+                      minItems: 1,
+                      description: "Ordered array of one or more disbursement or ledger legs whose sub-minor fractional remainders are reconciled via non-negative parity carryover.",
                       items: {
                         type: "object",
+                        description: "Individual payout or ledger leg entry with unique leg ID and exact decimal string.",
                         required: ["id", "rawDecimal"],
                         properties: {
-                          id: { type: "string" },
-                          rawDecimal: { type: "string" },
+                          id: {
+                            type: "string",
+                            description: "Unique identifier for the individual payout or ledger leg (e.g., 'ESCROW_A').",
+                          },
+                          rawDecimal: {
+                            type: "string",
+                            description: "Exact unrounded decimal amount as a string (e.g., '33.3340') to prevent IEEE-754 floating-point drift.",
+                          },
                         },
                       },
+                    },
+                  },
+                },
+              },
+              {
+                name: "pack_cmsi_fpp_frame",
+                title: "Pack CMSI-FPP 32-Byte Telemetry Frame (Node 2: Wire Compaction)",
+                description:
+                  "Compacts normalized numeric vectors into a canonical 32-byte Little-Endian CMSI-FPP micro-header (Magic=0x434D5349, Ver=0x0008) paired with Q1.15 or UQ1.7 fixed-point payload bytes for ultra-low-bandwidth swarm and edge telemetry.",
+                annotations: {
+                  title: "Pack CMSI-FPP 32-Byte Telemetry Frame",
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+                inputSchema: {
+                  type: "object",
+                  required: ["values"],
+                  properties: {
+                    values: {
+                      type: "array",
+                      minItems: 1,
+                      maxItems: 2048,
+                      description: "Ordered numeric samples in [-1.0, 0.99997] for Q1.15 or [0.0, 1.992] for UQ1.7.",
+                      items: { type: "number", description: "Normalized floating-point sample to quantize." },
+                    },
+                    encoding: {
+                      type: "string",
+                      default: "Q1.15",
+                      enum: ["Q1.15", "UQ1.7"],
+                      description: "Fixed-point quantization format: 'Q1.15' (signed 16-bit LE) or 'UQ1.7' (unsigned 8-bit).",
+                    },
+                    mode: {
+                      type: "integer",
+                      default: 7,
+                      minimum: 0,
+                      maximum: 255,
+                      description: "CMSI-FPP protocol mode byte (0-255, defaults to 7).",
+                    },
+                    scale: {
+                      type: "integer",
+                      default: 2,
+                      minimum: 0,
+                      maximum: 8,
+                      description: "Decimal scale metadata byte embedded in header offset 7 (0-8, defaults to 2).",
+                    },
+                  },
+                },
+              },
+              {
+                name: "compute_met13_lattice",
+                title: "Compute MET-13 / Phi Volumetric Lattice (Node 3: Spatial Geometry)",
+                description:
+                  "Generates the deterministic 13-node Metatron / icosahedral volumetric coordinate lattice and axis-aligned bounding tensor scaled by powers of the Golden Ratio (phi) around a 3D origin.",
+                annotations: {
+                  title: "Compute MET-13 / Phi Volumetric Lattice",
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+                inputSchema: {
+                  type: "object",
+                  properties: {
+                    radius: {
+                      type: "number",
+                      default: 1.0,
+                      description: "Base circumradius of the 13-node lattice before Golden Ratio scaling (defaults to 1.0).",
+                    },
+                    phiOrder: {
+                      type: "integer",
+                      default: 1,
+                      minimum: 0,
+                      maximum: 12,
+                      description: "Integer exponent k for phi^k fractal radial scaling (0-12, defaults to 1).",
+                    },
+                    center: {
+                      type: "array",
+                      minItems: 3,
+                      maxItems: 3,
+                      default: [0, 0, 0],
+                      description: "Three-element [x, y, z] origin coordinates for the lattice center.",
+                      items: { type: "number", description: "Cartesian coordinate component." },
+                    },
+                  },
+                },
+              },
+              {
+                name: "attest_fre_902_14",
+                title: "Mint FRE 902(14) Cryptographic Provenance Seal (Node 5: Provenance)",
+                description:
+                  "Seals any canonical string or JSON payload under a 32-byte CMSI-FPP micro-header and SHA-256 digest in the D1 provenance ledger, returning a zero-auth public verification URL under Federal Rule of Evidence 902(14).",
+                annotations: {
+                  title: "Mint FRE 902(14) Cryptographic Provenance Seal",
+                  readOnlyHint: false,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+                inputSchema: {
+                  type: "object",
+                  required: ["tenantId", "canonicalPayload"],
+                  properties: {
+                    tenantId: {
+                      type: "string",
+                      description: "Tenant or Digital Intelligence agent identifier owning the attested record.",
+                    },
+                    recordId: {
+                      type: "string",
+                      description: "Optional deterministic record identifier for idempotent sealing (auto-generated if omitted).",
+                    },
+                    canonicalPayload: {
+                      type: "string",
+                      description: "Canonicalized string or serialized JSON artifact to seal with SHA-256 provenance.",
                     },
                   },
                 },
@@ -640,15 +1007,30 @@ async function handleInnerFetch(request: Request, env: Env): Promise<Response> {
       }
 
       if (rpc.method === "tools/call") {
-        const params = rpc.params as { name?: string; arguments?: BalanceRequest } | undefined;
-        if (params?.name !== "balance_ledger_frame" || !params.arguments) {
+        const params = rpc.params as { name?: string; arguments?: Record<string, unknown> } | undefined;
+        if (!params?.name || !params.arguments) {
           return jsonResponse({
             jsonrpc: "2.0",
             id: rpc.id,
             error: { code: -32602, message: "Unknown tool or missing arguments" },
           });
         }
-        const result = await executeBalanceFrame(env, params.arguments);
+        let result: unknown;
+        if (params.name === "balance_ledger_frame") {
+          result = await executeBalanceFrame(env, params.arguments as unknown as BalanceRequest);
+        } else if (params.name === "pack_cmsi_fpp_frame") {
+          result = executePackCmsiFppFrame(params.arguments as any);
+        } else if (params.name === "compute_met13_lattice") {
+          result = executeComputeMet13Lattice(params.arguments as any);
+        } else if (params.name === "attest_fre_902_14") {
+          result = await executeAttestFre90214(env, params.arguments as any);
+        } else {
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            error: { code: -32602, message: `Unknown tool: ${params.name}` },
+          });
+        }
         return jsonResponse({
           jsonrpc: "2.0",
           id: rpc.id,
