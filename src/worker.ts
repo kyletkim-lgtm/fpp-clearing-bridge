@@ -558,6 +558,8 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Payment-Proof, Mcp-Method, Mcp-Name",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
       ...extraHeaders,
     },
   });
@@ -673,7 +675,12 @@ async function handleInnerFetch(request: Request, env: Env): Promise<Response> {
       status: 200,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
+        "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+        "Content-Security-Policy": "default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
         "Referrer-Policy": "no-referrer",
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"
       },
     });

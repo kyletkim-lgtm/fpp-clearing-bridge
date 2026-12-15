@@ -26,6 +26,8 @@ function jsonResponse(payload: unknown, status = 200, extraHeaders?: Record<stri
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization, Stripe-Signature, Mcp-Method, Mcp-Name",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
       ...extraHeaders
     }
   });
