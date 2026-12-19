@@ -125,10 +125,11 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     return jsonResponse({
       $schema: "https://modelcontextprotocol.io/schemas/server-card/v1.0",
       version: "1.0",
-      protocolVersion: "2025-06-18",
+      protocolVersion: "2026-07-28",
+      supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05"],
       serverInfo: {
         name: "fpp-clearing-bridge",
-        version: "8.1.0",
+        version: "8.2.0",
         description: "CMSI-FPP Zero-Custody Deterministic Multi-Leg Ledger Clearing & FRE 902(14) Attestation Engine (Docket: DAT-IP-2026-FPP-08-REV2)",
         provider: {
           name: "Direct Access Technologies LLC",
@@ -139,7 +140,19 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       },
       transport: {
         type: "streamable-http",
-        endpoint: "https://api.directaccessadvisory.com/mcp"
+        endpoint: "https://api.directaccessadvisory.com/mcp",
+        supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2024-11-05"],
+        discoveryAuth: "NONE",
+        toolsCallAuth: "BEARER_DAT_LIVE_METERED"
+      },
+      freeHandshake: {
+        auth: "NONE",
+        mcpEndpoint: "https://directaccessadvisory.com/mcp",
+        supportedProtocolVersions: ["2026-07-28", "2025-11-25"],
+        verifyEndpoint: "https://directaccessadvisory.com/api/v1/fpp/verify",
+        quoteEndpoint: "https://directaccessadvisory.com/api/v1/fpp/quote",
+        openapiUrl: "https://directaccessadvisory.com/openapi.json",
+        tools: ["fpp_verify_frame", "fpp_encode_frame", "fpp_clear_quote"]
       },
       compliance: {
         custodyModel: "ZERO_CUSTODY_ATTESTATION_ONLY",
@@ -189,14 +202,18 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       openapi: "3.1.0",
       info: {
         title: "CMSI-FPP Autonomous DI Clearing Bridge",
-        version: "8.1.0",
-        description: "Zero-custody deterministic ledger clearing and FRE 902(14) cryptographic provenance API operated by Direct Access Technologies LLC (CAGE: 26UM9 | UEI: QLPEB23M93L5).",
+        version: "8.2.0",
+        description: "Zero-custody deterministic ledger clearing and FRE 902(14) cryptographic provenance API operated by Direct Access Technologies LLC (CAGE: 26UM9 | UEI: QLPEB23M93L5). MCP discovery (server/discover, initialize, tools/list) requires no auth; tools/call and POST /v1/balance require Bearer dat_live_*. For free stateless frame encoding, verification, and quoting, use https://directaccessadvisory.com/openapi.json and https://directaccessadvisory.com/mcp.",
         contact: { email: "kyle@directaccessadvisory.com", url: "https://directaccessadvisory.com" }
+      },
+      externalDocs: {
+        description: "Unified OpenAPI 3.1 spec (18 paths including free verify/quote/MCP handshake)",
+        url: "https://directaccessadvisory.com/openapi.json"
       },
       servers: [{ url: "https://api.directaccessadvisory.com" }],
       paths: {
         "/v1/balance": { post: { summary: "Clear multi-leg decimal frame with non-negative parity carryover and FRE 902(14) SHA-256 seal", security: [{ bearerAuth: [] }] } },
-        "/mcp": { post: { summary: "JSON-RPC 2.0 MCP transport exposing balance_ledger_frame", security: [{ bearerAuth: [] }] } },
+        "/mcp": { post: { summary: "JSON-RPC 2.0 MCP transport: server/discover, initialize, and tools/list are open (no auth); tools/call requires Bearer dat_live_* ($0.005/call)", security: [] } },
         "/v1/verify/{hash}": { get: { summary: "Zero-auth public FRE 902(14) cryptographic audit verification" } },
         "/v1/billing/claim": { get: { summary: "One-time retrieval of provisioned dat_live_* API key by Stripe Checkout session_id" } },
         "/v1/billing/success": { get: { summary: "One-click browser key retrieval and drop-in mcp.json configuration handoff" } }
@@ -212,7 +229,11 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       "",
       "- Custody Model: Strictly zero-custody mathematical clearing and cryptographic attestation. Client principal funds never pass through Direct Access Technologies LLC.",
       "- Evidentiary Standard: FRE 902(14) SHA-256 provenance + 32-byte Little-Endian micro-header (Magic=0x434D5349, Ver=0x0008).",
-      "- MCP Endpoint: https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json | Version: 8.1.0)\n- Solver Node 1 (Atomic Financial EDI): MCP tool `balance_ledger_frame` & POST https://api.directaccessadvisory.com/v1/balance\n- Solver Node 2 (CMSI-FPP Wire Compaction): MCP tool `pack_cmsi_fpp_frame` (32-byte LE header Magic=0x434D5349, Ver=0x0008, Q1.15/UQ1.7)\n- Solver Node 3 (MET-13 Volumetric Lattice): MCP tool `compute_met13_lattice` (13-node phi-scaled spatial geometry & bounding tensor)\n- Solver Node 4 (Defense Survivability & Passive Sensing): https://directaccessadvisory.com/mitre-hub (ARGIVE, TRIFOIL-ALS, THERM-ALCHEMY)\n- Solver Node 5 (FRE 902(14) Provenance Seal): MCP tool `attest_fre_902_14` & GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}",
+      "- Free Stateless MCP Handshake (No Key Required): POST/GET https://directaccessadvisory.com/mcp (2026-07-28 & 2025-11-25 | tools: fpp_verify_frame, fpp_encode_frame, fpp_clear_quote)",
+      "- Free CMSI-FPP v8 Frame Verifier (No Key Required): POST https://directaccessadvisory.com/api/v1/fpp/verify",
+      "- Unbilled Clearing Quote & Exit Gate (No Key Required): GET/POST https://directaccessadvisory.com/api/v1/fpp/quote (5 consecutive SHA-256 matches, 0 errors)",
+      "- Unified OpenAPI 3.1 Spec (18 paths): https://directaccessadvisory.com/openapi.json",
+      "- Metered MCP Endpoint (server/discover, initialize, tools/list FREE; tools/call Bearer dat_live_* $0.005/call): https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json | Version: 8.2.0)\n- Solver Node 1 (Atomic Financial EDI): MCP tool `balance_ledger_frame` & POST https://api.directaccessadvisory.com/v1/balance\n- Solver Node 2 (CMSI-FPP Wire Compaction): MCP tool `pack_cmsi_fpp_frame` (32-byte LE header Magic=0x434D5349, Ver=0x0008, Q1.15/UQ1.7)\n- Solver Node 3 (MET-13 Volumetric Lattice): MCP tool `compute_met13_lattice` (13-node phi-scaled spatial geometry & bounding tensor)\n- Solver Node 4 (Defense Survivability & Passive Sensing): https://directaccessadvisory.com/mitre-hub (ARGIVE, TRIFOIL-ALS, THERM-ALCHEMY)\n- Solver Node 5 (FRE 902(14) Provenance Seal): MCP tool `attest_fre_902_14` & GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}",
       "- REST Clearing Endpoint: POST https://api.directaccessadvisory.com/v1/balance",
       "- Public FRE 902(14) Audit Verifier: GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}",
       `- Automated Stripe Onboarding: Prepaid API Credits (${STRIPE_CHECKOUT_LINKS.prepaid_api_credits})`,
@@ -530,6 +551,45 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     return new Request(request, { headers });
   };
 
+  // 6b. Open unauthenticated MCP discovery (never billed, never debits tenant credits)
+  if (request.method === "POST" && path === "/mcp" && typeof bufferedBodyText === "string") {
+    try {
+      const rpcProbe = JSON.parse(bufferedBodyText) as {
+        jsonrpc?: unknown;
+        id?: string | number | null;
+        method?: unknown;
+      };
+      if (rpcProbe && typeof rpcProbe === "object" && !Array.isArray(rpcProbe) && rpcProbe.jsonrpc === "2.0") {
+        if (rpcProbe.method === "server/discover") {
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id: rpcProbe.id ?? null,
+            result: {
+              resultType: "complete",
+              supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2024-11-05"],
+              capabilities: { tools: { listChanged: false } },
+              _meta: {
+                "io.modelcontextprotocol/serverInfo": {
+                  name: "fpp-clearing-bridge",
+                  version: "8.2.0",
+                  title: "CMSI-FPP Autonomous DI Clearing Bridge (discovery free; tools/call Bearer metered)"
+                }
+              }
+            }
+          }, 200);
+        }
+        if (rpcProbe.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (rpcProbe.method === "initialize" || rpcProbe.method === "tools/list") {
+          return rebuildForwardedRequest(new Headers(request.headers));
+        }
+      }
+    } catch {
+      // Malformed JSON falls through to standard auth/error handling
+    }
+  }
+
   // 7. Authenticate & meter self-serve dat_live_* keys transparently
   const authHeader = request.headers.get("Authorization") || "";
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
@@ -537,9 +597,15 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
   if (!token) {
     return jsonResponse({
       error: "Unauthorized: Bearer API key required",
+      note: "MCP server/discover, initialize, and tools/list require no auth on this endpoint; tools/call and POST /v1/balance require Bearer dat_live_* ($0.005/call). For free stateless encode/verify/quote tools, use https://directaccessadvisory.com/mcp.",
+      freeHandshakeMcp: "https://directaccessadvisory.com/mcp",
+      freeVerifyEndpoint: "https://directaccessadvisory.com/api/v1/fpp/verify",
+      freeQuoteEndpoint: "https://directaccessadvisory.com/api/v1/fpp/quote",
       onboardingCheckoutLinks: STRIPE_CHECKOUT_LINKS,
-      discovery: "https://api.directaccessadvisory.com/.well-known/mcp.json"
-    }, 401);
+      discovery: "https://directaccessadvisory.com/.well-known/mcp.json"
+    }, 401, {
+      "WWW-Authenticate": "Bearer realm=\"fpp-clearing-bridge\", resource_metadata=\"https://directaccessadvisory.com/.well-known/mcp.json\""
+    });
   }
 
   if (env.API_SHARED_KEY) {
@@ -567,13 +633,42 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
 
     const unitCost = Number(env.UNIT_PRICE_MICRO_USD || "5000");
     if (env.REQUIRE_PAYMENT_GATE === "true" && row.credit_micro_units < unitCost) {
+      const x402Req = {
+        x402Version: 2,
+        error: "Payment Required: Prepaid micro-unit balance exhausted",
+        resource: {
+          url: request.url,
+          description: "CMSI-FPP metered clearing call ($0.005 / 5000 micro-USD)",
+          mimeType: "application/json"
+        },
+        accepts: [
+          {
+            scheme: "dat-prepaid-or-stripe",
+            network: "fiat:usd",
+            amount: String(unitCost),
+            asset: "MICRO_USD",
+            payTo: STRIPE_CHECKOUT_LINKS.prepaid_api_credits,
+            extra: {
+              tenantId: row.tenant_id,
+              remainingMicroUnits: row.credit_micro_units,
+              humanCheckoutUrl: STRIPE_CHECKOUT_LINKS.prepaid_api_credits
+            }
+          }
+        ]
+      };
+      const x402B64 = btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(x402Req))));
       return jsonResponse({
         error: "Payment Required: Prepaid micro-unit balance exhausted",
         tenantId: row.tenant_id,
         remainingMicroUnits: row.credit_micro_units,
         requiredMicroUnits: unitCost,
+        x402Version: 2,
+        freeHandshakeMcp: "https://directaccessadvisory.com/mcp",
         topUpLinks: STRIPE_CHECKOUT_LINKS
-      }, 402);
+      }, 402, {
+        "PAYMENT-REQUIRED": x402B64,
+        "Access-Control-Expose-Headers": "PAYMENT-REQUIRED"
+      });
     }
 
     await env.FPP_LEDGER.prepare(

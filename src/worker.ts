@@ -817,13 +817,19 @@ async function handleInnerFetch(request: Request, env: Env): Promise<Response> {
       };
 
       if (rpc.method === "initialize") {
+        const reqProto =
+          (rpc.params && typeof rpc.params.protocolVersion === "string"
+            ? rpc.params.protocolVersion
+            : request.headers.get("MCP-Protocol-Version")) || "2025-11-25";
+        const supportedProtos = ["2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05"];
+        const negotiatedProto = supportedProtos.includes(reqProto) ? reqProto : "2025-11-25";
         return jsonResponse({
           jsonrpc: "2.0",
           id: rpc.id,
           result: {
-            protocolVersion: "2024-11-05",
-            serverInfo: { name: "fpp-clearing-bridge", version: "8.1.0" },
-            capabilities: { tools: {} },
+            protocolVersion: negotiatedProto,
+            serverInfo: { name: "fpp-clearing-bridge", version: "8.2.0" },
+            capabilities: { tools: { listChanged: false } },
           },
         });
       }
