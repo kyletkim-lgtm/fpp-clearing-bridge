@@ -441,9 +441,9 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         return jsonResponse({ received: true, skippedNonApiCheckout: true, eventId: event.id }, 200);
       }
       const sessionOrInvId = obj.id || event.id;
-      const amountCents = Number(obj.amount_total || 0);
-      const creditedMicroUnits = Math.max(0, amountCents * 10000);
-      const email = obj.customer_details?.email || "unassigned@client.local";
+      const amountCents = Number(obj.amount_total ?? obj.amount_paid ?? obj.amount_received ?? 0);
+      const creditedMicroUnits = Math.max(0, Math.round(amountCents) * 10000);
+      const email = obj.customer_details?.email || obj.customer_email || obj.receipt_email || "unassigned@client.local";
       const tenantId = obj.metadata?.tenant_id || `STRIPE-${sessionOrInvId.slice(-12).toUpperCase()}`;
 
       const rawApiKey = `dat_live_${crypto.randomUUID().replace(/-/g, "")}`;
