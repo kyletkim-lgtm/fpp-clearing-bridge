@@ -92,6 +92,183 @@ async function verifyStripeSignature(rawBody: string, sigHeader: string, secret:
   return v1Sigs.some((candidate) => timingSafeEqualHex(candidate, expectedHex));
 }
 
+// [DAT_BRIDGE_FRE902_RECURRING_V1] Unified FRE 902(14) Evidence Chain & Recurring Top-Up Helpers
+const BRIDGE_DOCKET_ID = "DAT-IP-2026-FPP-08-REV2";
+const BRIDGE_VAULT_GENESIS_SHA256 = "a7f3c9e2b1d40856a9e34c7180fd12a95c8e41207b63f5d90182ce45ab78e019";
+const BRIDGE_MICRO_UNITS_PER_CENT = 10000; // $0.01 = 10,000 micro_units (2 frames @ $0.005/frame)
+const BRIDGE_ALLOWED_INVOICE_REASONS = new Set(["subscription_cycle", "subscription_update", "manual"]);
+
+interface StripeWebhookObject {
+  id?: string;
+  amount_total?: number;
+  amount_paid?: number;
+  amount_received?: number;
+  amount?: number;
+  currency?: string;
+  customer?: string | { id?: string };
+  subscription?: string | { id?: string };
+  customer_details?: { email?: string };
+  customer_email?: string;
+  receipt_email?: string;
+  success_url?: string;
+  payment_status?: string;
+  billing_reason?: string;
+  period_start?: number;
+  period_end?: number;
+  lines?: { data?: Array<{ period?: { start?: number; end?: number } }> };
+  metadata?: { tenant_id?: string; service?: string; credit_micro_units?: string };
+  subscription_details?: { metadata?: { tenant_id?: string; service?: string; credit_micro_units?: string } };
+}
+
+function extractStripeSigTimestamp(sigHeader: string): number {
+  const parts = sigHeader.split(",").map((p) => p.trim());
+  const tPart = parts.find((p) => p.startsWith("t="));
+  const n = tPart ? Number(tPart.slice(2)) : NaN;
+  return Number.isFinite(n) ? Math.trunc(n) : Math.floor(Date.now() / 1000);
+}
+
+function extractStringOrId(val: string | { id?: string } | undefined): string {
+  if (typeof val === "string") return val.trim();
+  if (val && typeof val === "object" && typeof val.id === "string") return val.id.trim();
+  return "";
+}
+
+function extractBridgePeriodBounds(obj: StripeWebhookObject): { periodStart: number | null; periodEnd: number | null } {
+  let periodStart = Number.isFinite(obj.period_start) ? Math.trunc(Number(obj.period_start)) : null;
+  let periodEnd = Number.isFinite(obj.period_end) ? Math.trunc(Number(obj.period_end)) : null;
+  const lines = Array.isArray(obj.lines?.data) ? obj.lines.data : [];
+  for (const line of lines) {
+    if (line?.period?.start && Number.isFinite(line.period.start)) {
+      const s = Math.trunc(line.period.start);
+      periodStart = periodStart === null ? s : Math.min(periodStart, s);
+    }
+    if (line?.period?.end && Number.isFinite(line.period.end)) {
+      const e = Math.trunc(line.period.end);
+      periodEnd = periodEnd === null ? e : Math.max(periodEnd, e);
+    }
+  }
+  return { periodStart, periodEnd };
+}
+
+async function appendBridgeFre902Evidence(
+  db: D1Database,
+  params: {
+    recordType: "STRIPE_SETTLEMENT" | "DISPUTE_OR_REFUND" | "STRIPE_EVENT";
+    stripeEventId: string;
+    eventType: string;
+    sessionId: string;
+    referenceId: string;
+    emailSha256: string;
+    amountCents: number;
+    currency: string;
+    stripeSigTs: number;
+    rawPayloadSha256: string;
+    sealedAt: string;
+  }
+): Promise<{ seq_num: number | null; evidence_id: string; chain_sha256: string } | null> {
+  try {
+    const existing = await db
+      .prepare("SELECT seq_num, evidence_id, chain_sha256 FROM fre902_evidence_chain WHERE stripe_event_id = ?1 LIMIT 1")
+      .bind(params.stripeEventId)
+      .first<{ seq_num: number; evidence_id: string; chain_sha256: string }>();
+    if (existing) return existing;
+
+    const latest = await db
+      .prepare("SELECT chain_sha256 FROM fre902_evidence_chain ORDER BY seq_num DESC LIMIT 1")
+      .first<{ chain_sha256: string }>();
+    const prevChainSha256 = latest?.chain_sha256 || BRIDGE_VAULT_GENESIS_SHA256;
+
+    const canonicalObj = {
+      cage: "26UM9",
+      uei: "QLPEB23M93L5",
+      docket_id: BRIDGE_DOCKET_ID,
+      record_type: params.recordType,
+      stripe_event_id: params.stripeEventId,
+      event_type: params.eventType,
+      session_id: params.sessionId,
+      reference_id: params.referenceId,
+      counterparty_email_sha256: params.emailSha256,
+      amount_cents: params.amountCents,
+      currency: params.currency,
+      stripe_sig_timestamp: params.stripeSigTs,
+      raw_payload_sha256: params.rawPayloadSha256,
+      sealed_at_utc: params.sealedAt
+    };
+    const canonicalRecordSha256 = await sha256Hex(JSON.stringify(canonicalObj));
+    const chainSha256 = await sha256Hex(`${prevChainSha256}:${canonicalRecordSha256}`);
+    const evidenceId = `EVD-${canonicalRecordSha256.slice(0, 16).toUpperCase()}`;
+
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO fre902_evidence_chain
+          (evidence_id, docket_id, record_type, stripe_event_id, reference_id, counterparty_email_sha256,
+           amount_cents, currency, stripe_sig_timestamp, raw_payload_sha256, canonical_record_sha256,
+           prev_chain_sha256, chain_sha256, statutory_basis, sealed_at_utc)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'FRE_902_13_AND_902_14_SHA256', ?14)`
+      )
+      .bind(
+        evidenceId,
+        BRIDGE_DOCKET_ID,
+        params.recordType,
+        params.stripeEventId,
+        params.referenceId,
+        params.emailSha256,
+        params.amountCents,
+        params.currency,
+        params.stripeSigTs,
+        params.rawPayloadSha256,
+        canonicalRecordSha256,
+        prevChainSha256,
+        chainSha256,
+        params.sealedAt
+      )
+      .run();
+
+    const committed = await db
+      .prepare("SELECT seq_num FROM fre902_evidence_chain WHERE evidence_id = ?1 LIMIT 1")
+      .bind(evidenceId)
+      .first<{ seq_num: number }>();
+
+    return { seq_num: committed?.seq_num ?? null, evidence_id: evidenceId, chain_sha256: chainSha256 };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveBridgeTenantId(
+  db: D1Database,
+  metaTenantId: string,
+  subscriptionId: string,
+  customerId: string,
+  emailLower: string
+): Promise<string | null> {
+  if (metaTenantId) {
+    const r = await db.prepare("SELECT tenant_id FROM tenant_api_keys WHERE tenant_id = ?1 LIMIT 1").bind(metaTenantId).first<{ tenant_id: string }>();
+    if (r?.tenant_id) return r.tenant_id;
+  }
+  if (subscriptionId) {
+    const r = await db
+      .prepare("SELECT tenant_id FROM stripe_recurring_subscriptions WHERE stripe_subscription_id = ?1 AND tenant_id IS NOT NULL LIMIT 1")
+      .bind(subscriptionId)
+      .first<{ tenant_id: string }>();
+    if (r?.tenant_id) return r.tenant_id;
+  }
+  if (customerId) {
+    const r = await db
+      .prepare("SELECT tenant_id FROM stripe_recurring_subscriptions WHERE stripe_customer_id = ?1 AND tenant_id IS NOT NULL ORDER BY updated_at_utc DESC LIMIT 1")
+      .bind(customerId)
+      .first<{ tenant_id: string }>();
+    if (r?.tenant_id) return r.tenant_id;
+  }
+  if (emailLower && emailLower.includes("@") && emailLower !== "unassigned@client.local") {
+    const r = await db
+      .prepare("SELECT tenant_id FROM tenant_api_keys WHERE LOWER(stripe_customer_email) = ?1 ORDER BY updated_at DESC LIMIT 1")
+      .bind(emailLower)
+      .first<{ tenant_id: string }>();
+    if (r?.tenant_id) return r.tenant_id;
+  }
+  return null;
+}
 export async function handlePublicDiscoveryAndWebhook(request: Request, env: BillingEnv): Promise<Response | Request> {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -528,7 +705,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     }, 200, NO_STORE_HEADERS);
   }
 
-  // 5. Stripe Webhook Receiver (POST /v1/billing/webhook)
+  // 5. Stripe Webhook Receiver (POST /v1/billing/webhook) — Recurring Top-Ups + Zero Duplicate Keys + FRE 902(14)
   if (request.method === "POST" && path === "/v1/billing/webhook") {
     if (!env.STRIPE_WEBHOOK_SECRET) {
       return jsonResponse({ error: "STRIPE_WEBHOOK_SECRET not configured on Worker" }, 503);
@@ -544,77 +721,259 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       return jsonResponse({ error: "Invalid Stripe-Signature" }, 401);
     }
 
-    let event: {
-      id: string;
-      type: string;
-      data?: {
-        object?: {
-          id?: string;
-          amount_total?: number;
-          customer_details?: { email?: string };
-          success_url?: string;
-          metadata?: { tenant_id?: string; service?: string };
-        };
-      };
-    };
+    let event: { id?: string; type?: string; data?: { object?: StripeWebhookObject } };
     try {
       event = JSON.parse(bodyCheck.rawText);
     } catch {
       return jsonResponse({ error: "Invalid JSON webhook payload" }, 400);
     }
 
+    const eventId = typeof event.id === "string" && event.id ? event.id : "";
+    const eventType = typeof event.type === "string" && event.type ? event.type : "";
+    if (!eventId || !eventType) {
+      return jsonResponse({ error: "Missing Stripe event id or type" }, 400);
+    }
+
     const existing = await env.FPP_LEDGER.prepare(
       "SELECT event_id FROM processed_stripe_events WHERE event_id = ?1"
-    ).bind(event.id).first();
+    ).bind(eventId).first();
     if (existing) {
-      return jsonResponse({ received: true, duplicate: true, eventId: event.id }, 200);
+      return jsonResponse({ received: true, duplicate: true, eventId }, 200);
     }
 
     const nowIso = new Date().toISOString();
+    const obj: StripeWebhookObject = event.data?.object || {};
+    const sessionOrInvId = typeof obj.id === "string" && obj.id ? obj.id : eventId;
+    const customerId = extractStringOrId(obj.customer);
+    const subscriptionId =
+      extractStringOrId(obj.subscription) ||
+      (eventType.startsWith("customer.subscription.") && typeof obj.id === "string" ? obj.id.trim() : "");
+    const amountCents = Number(obj.amount_total ?? obj.amount_paid ?? obj.amount_received ?? obj.amount ?? 0);
+    const currency = typeof obj.currency === "string" ? obj.currency.toLowerCase() : "usd";
+    const billingReason = typeof obj.billing_reason === "string" ? obj.billing_reason.toLowerCase() : "";
+    const emailRaw = obj.customer_details?.email || obj.customer_email || obj.receipt_email || "unassigned@client.local";
+    const emailLower = emailRaw.trim().toLowerCase();
+    const metaTenantId = (obj.metadata?.tenant_id || obj.subscription_details?.metadata?.tenant_id || "").trim();
+    const metaMicro = obj.metadata?.credit_micro_units || obj.subscription_details?.metadata?.credit_micro_units;
+    const creditedMicroUnits =
+      metaMicro && Number.isFinite(Number(metaMicro)) && Number(metaMicro) > 0
+        ? Math.trunc(Number(metaMicro))
+        : Math.max(0, Math.round(amountCents) * BRIDGE_MICRO_UNITS_PER_CENT);
+
+    const rawPayloadSha256 = await sha256Hex(bodyCheck.rawText);
+    const emailSha256 = await sha256Hex(emailLower);
+    const stripeSigTs = extractStripeSigTimestamp(sigHeader);
+
     await env.FPP_LEDGER.prepare(
       "INSERT INTO processed_stripe_events (event_id, event_type, processed_at) VALUES (?1, ?2, ?3)"
-    ).bind(event.id, event.type, nowIso).run();
+    ).bind(eventId, eventType, nowIso).run();
 
-    if (event.type === "checkout.session.completed" || event.type === "invoice.paid") {
-      const obj = event.data?.object || {};
-      const isApiCheckout =
-        obj.metadata?.service === "fpp-clearing-bridge" ||
-        (typeof obj.success_url === "string" &&
-          (obj.success_url.includes("api.directaccessadvisory.com/v1/billing/claim") ||
-            obj.success_url.includes("api.directaccessadvisory.com/v1/billing/success")));
-      if (!isApiCheckout) {
-        return jsonResponse({ received: true, skippedNonApiCheckout: true, eventId: event.id }, 200);
+    // 5a. Recurring delinquency / cancellation lifecycle gating
+    if (eventType === "invoice.payment_failed" || eventType === "customer.subscription.deleted") {
+      const targetStatus = eventType === "invoice.payment_failed" ? "PAST_DUE" : "CANCELED";
+      const existingTenantId = await resolveBridgeTenantId(env.FPP_LEDGER, metaTenantId, subscriptionId, customerId, emailLower);
+
+      if (existingTenantId) {
+        await env.FPP_LEDGER.prepare(
+          "UPDATE tenant_api_keys SET status = ?1, updated_at = ?2 WHERE tenant_id = ?3"
+        ).bind(targetStatus, nowIso, existingTenantId).run();
       }
-      const sessionOrInvId = obj.id || event.id;
-      const amountCents = Number(obj.amount_total ?? obj.amount_paid ?? obj.amount_received ?? 0);
-      const creditedMicroUnits = Math.max(0, Math.round(amountCents) * 10000);
-      const email = obj.customer_details?.email || obj.customer_email || obj.receipt_email || "unassigned@client.local";
-      const tenantId = obj.metadata?.tenant_id || `STRIPE-${sessionOrInvId.slice(-12).toUpperCase()}`;
+      if (subscriptionId || customerId) {
+        const subKey = subscriptionId || `cust:${customerId}`;
+        await env.FPP_LEDGER.prepare(
+          `INSERT INTO stripe_recurring_subscriptions
+            (stripe_subscription_id, stripe_customer_id, customer_email, tenant_id, billing_status,
+             last_invoice_id, last_event_id, current_period_start, current_period_end,
+             total_cycles_paid, total_credited_micro_units, updated_at_utc)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 0, 0, ?8)
+           ON CONFLICT(stripe_subscription_id) DO UPDATE SET
+             billing_status = excluded.billing_status,
+             last_invoice_id = COALESCE(excluded.last_invoice_id, stripe_recurring_subscriptions.last_invoice_id),
+             last_event_id = excluded.last_event_id,
+             updated_at_utc = excluded.updated_at_utc`
+        ).bind(
+          subKey,
+          customerId || "unknown_customer",
+          emailLower,
+          existingTenantId,
+          targetStatus,
+          eventType === "invoice.payment_failed" ? sessionOrInvId : null,
+          eventId,
+          nowIso
+        ).run();
+      }
 
-      const rawApiKey = `dat_live_${crypto.randomUUID().replace(/-/g, "")}`;
-      const keyHash = await sha256Hex(rawApiKey);
-
-      await env.FPP_LEDGER.prepare(
-        `INSERT INTO tenant_api_keys (key_hash, tenant_id, stripe_customer_email, credit_micro_units, total_frames_cleared, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 0, 'ACTIVE', ?5, ?5)`
-      ).bind(keyHash, tenantId, email, creditedMicroUnits, nowIso).run();
-
-      await env.FPP_LEDGER.prepare(
-        `INSERT OR REPLACE INTO stripe_key_claims (session_id, raw_api_key, tenant_id, credited_micro_units, created_at, claimed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, NULL)`
-      ).bind(sessionOrInvId, rawApiKey, tenantId, creditedMicroUnits, nowIso).run();
+      const fre902 = await appendBridgeFre902Evidence(env.FPP_LEDGER, {
+        recordType: "STRIPE_EVENT",
+        stripeEventId: eventId,
+        eventType,
+        sessionId: sessionOrInvId,
+        referenceId: existingTenantId || subscriptionId || sessionOrInvId,
+        emailSha256,
+        amountCents: Math.trunc(amountCents),
+        currency,
+        stripeSigTs,
+        rawPayloadSha256,
+        sealedAt: nowIso
+      });
 
       return jsonResponse({
         received: true,
-        provisioned: true,
-        tenantId,
-        sessionId: sessionOrInvId,
-        creditedMicroUnits,
-        docket: "DAT-IP-2026-FPP-08-REV2"
+        eventId,
+        eventType,
+        tenantId: existingTenantId,
+        billingStatus: targetStatus,
+        fre902_evidence: fre902,
+        docket: BRIDGE_DOCKET_ID
       }, 200);
     }
 
-    return jsonResponse({ received: true, ignoredType: event.type }, 200);
+    // 5b. Dispute or refund preservation
+    if (eventType === "charge.dispute.created" || eventType === "charge.refunded") {
+      const fre902 = await appendBridgeFre902Evidence(env.FPP_LEDGER, {
+        recordType: "DISPUTE_OR_REFUND",
+        stripeEventId: eventId,
+        eventType,
+        sessionId: sessionOrInvId,
+        referenceId: customerId || sessionOrInvId,
+        emailSha256,
+        amountCents: Math.trunc(amountCents),
+        currency,
+        stripeSigTs,
+        rawPayloadSha256,
+        sealedAt: nowIso
+      });
+      return jsonResponse({ received: true, eventId, eventType, disputePreserved: true, fre902_evidence: fre902 }, 200);
+    }
+
+    // 5c. Settled checkout or recurring invoice.paid
+    if (eventType === "checkout.session.completed" || eventType === "invoice.paid") {
+      if (obj.payment_status === "unpaid") {
+        return jsonResponse({ received: true, skippedUnpaid: true, eventId }, 200);
+      }
+
+      if (eventType === "invoice.paid" && billingReason && !BRIDGE_ALLOWED_INVOICE_REASONS.has(billingReason)) {
+        return jsonResponse({
+          received: true,
+          skippedNonRecurringInvoice: true,
+          billingReason,
+          eventId
+        }, 200);
+      }
+
+      const existingTenantId = await resolveBridgeTenantId(env.FPP_LEDGER, metaTenantId, subscriptionId, customerId, emailLower);
+
+      const isExplicitApiCheckout =
+        obj.metadata?.service === "fpp-clearing-bridge" ||
+        obj.subscription_details?.metadata?.service === "fpp-clearing-bridge" ||
+        (typeof obj.success_url === "string" &&
+          (obj.success_url.includes("api.directaccessadvisory.com/v1/billing/claim") ||
+            obj.success_url.includes("api.directaccessadvisory.com/v1/billing/success")));
+
+      if (!isExplicitApiCheckout && !existingTenantId) {
+        return jsonResponse({ received: true, skippedNonApiCheckout: true, eventId }, 200);
+      }
+
+      const { periodStart, periodEnd } = extractBridgePeriodBounds(obj);
+      let tenantId = existingTenantId || metaTenantId || `STRIPE-${sessionOrInvId.slice(-12).toUpperCase()}`;
+      let mode: "TOPPED_UP_EXISTING_KEY" | "PROVISIONED_NEW_KEY" = "PROVISIONED_NEW_KEY";
+
+      if (existingTenantId) {
+        // Top up existing active tenant key — zero duplicate key minting
+        await env.FPP_LEDGER.prepare(
+          `UPDATE tenant_api_keys
+           SET credit_micro_units = credit_micro_units + ?1,
+               status = 'ACTIVE',
+               updated_at = ?2
+           WHERE tenant_id = ?3`
+        ).bind(creditedMicroUnits, nowIso, existingTenantId).run();
+
+        if (eventType === "checkout.session.completed") {
+          await env.FPP_LEDGER.prepare(
+            `INSERT OR REPLACE INTO stripe_key_claims (session_id, raw_api_key, tenant_id, credited_micro_units, created_at, claimed_at)
+             VALUES (?1, 'EXISTING_ACTIVE_KEY_TOPPED_UP', ?2, ?3, ?4, NULL)`
+          ).bind(sessionOrInvId, existingTenantId, creditedMicroUnits, nowIso).run();
+        }
+        mode = "TOPPED_UP_EXISTING_KEY";
+      } else {
+        // Brand-new tenant onboarding: mint one-time dat_live_* key
+        const rawApiKey = `dat_live_${crypto.randomUUID().replace(/-/g, "")}`;
+        const keyHash = await sha256Hex(rawApiKey);
+
+        await env.FPP_LEDGER.prepare(
+          `INSERT INTO tenant_api_keys (key_hash, tenant_id, stripe_customer_email, credit_micro_units, total_frames_cleared, status, created_at, updated_at)
+           VALUES (?1, ?2, ?3, ?4, 0, 'ACTIVE', ?5, ?5)`
+        ).bind(keyHash, tenantId, emailLower, creditedMicroUnits, nowIso).run();
+
+        await env.FPP_LEDGER.prepare(
+          `INSERT OR REPLACE INTO stripe_key_claims (session_id, raw_api_key, tenant_id, credited_micro_units, created_at, claimed_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, NULL)`
+        ).bind(sessionOrInvId, rawApiKey, tenantId, creditedMicroUnits, nowIso).run();
+      }
+
+      if (subscriptionId || customerId) {
+        const subKey = subscriptionId || `cust:${customerId}`;
+        await env.FPP_LEDGER.prepare(
+          `INSERT INTO stripe_recurring_subscriptions
+            (stripe_subscription_id, stripe_customer_id, customer_email, tenant_id, billing_status,
+             last_invoice_id, last_event_id, current_period_start, current_period_end,
+             total_cycles_paid, total_credited_micro_units, updated_at_utc)
+           VALUES (?1, ?2, ?3, ?4, 'ACTIVE', ?5, ?6, ?7, ?8, 1, ?9, ?10)
+           ON CONFLICT(stripe_subscription_id) DO UPDATE SET
+             stripe_customer_id = excluded.stripe_customer_id,
+             customer_email = COALESCE(excluded.customer_email, stripe_recurring_subscriptions.customer_email),
+             tenant_id = COALESCE(excluded.tenant_id, stripe_recurring_subscriptions.tenant_id),
+             billing_status = 'ACTIVE',
+             last_invoice_id = COALESCE(excluded.last_invoice_id, stripe_recurring_subscriptions.last_invoice_id),
+             last_event_id = excluded.last_event_id,
+             current_period_start = COALESCE(excluded.current_period_start, stripe_recurring_subscriptions.current_period_start),
+             current_period_end = COALESCE(excluded.current_period_end, stripe_recurring_subscriptions.current_period_end),
+             total_cycles_paid = stripe_recurring_subscriptions.total_cycles_paid + 1,
+             total_credited_micro_units = stripe_recurring_subscriptions.total_credited_micro_units + excluded.total_credited_micro_units,
+             updated_at_utc = excluded.updated_at_utc`
+        ).bind(
+          subKey,
+          customerId || "unknown_customer",
+          emailLower,
+          tenantId,
+          eventType === "invoice.paid" ? sessionOrInvId : null,
+          eventId,
+          periodStart,
+          periodEnd,
+          creditedMicroUnits,
+          nowIso
+        ).run();
+      }
+
+      const fre902 = await appendBridgeFre902Evidence(env.FPP_LEDGER, {
+        recordType: "STRIPE_SETTLEMENT",
+        stripeEventId: eventId,
+        eventType,
+        sessionId: sessionOrInvId,
+        referenceId: tenantId,
+        emailSha256,
+        amountCents: Math.trunc(amountCents),
+        currency,
+        stripeSigTs,
+        rawPayloadSha256,
+        sealedAt: nowIso
+      });
+
+      return jsonResponse({
+        received: true,
+        mode,
+        provisioned: mode === "PROVISIONED_NEW_KEY",
+        toppedUp: mode === "TOPPED_UP_EXISTING_KEY",
+        tenantId,
+        sessionId: sessionOrInvId,
+        creditedMicroUnits,
+        framesCredited: Math.floor(creditedMicroUnits / 5000),
+        fre902_evidence: fre902,
+        docket: BRIDGE_DOCKET_ID
+      }, 200);
+    }
+
+    return jsonResponse({ received: true, ignoredType: eventType }, 200);
   }
 
   // 6. Public FRE 902(14) verifier passes directly through
