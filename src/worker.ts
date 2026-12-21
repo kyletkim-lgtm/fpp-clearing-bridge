@@ -1079,7 +1079,7 @@ async function __datRecord401Audit(req: Request, env: Env, res: Response): Promi
     const db = (env as unknown as { FPP_LEDGER?: D1Database }).FPP_LEDGER; if (!db) return;
     const u = new URL(req.url), cf = ((req as unknown as { cf?: Record<string, unknown> }).cf) || {}, auth = req.headers.get("Authorization") || "";
     const scheme = !auth ? (req.headers.get("X-P4T-API-Key") ? "X_P4T_KEY" : (req.headers.get("Stripe-Signature") ? "STRIPE_SIG" : "NONE")) : (/^Bearer\s+dat_live_/i.test(auth) ? "BEARER_DAT_LIVE" : (/^Bearer\s+/i.test(auth) ? "BEARER_OTHER" : (/^L402\s+/i.test(auth) ? "L402" : "OTHER")));
-    let errCode = "HTTP_401"; try { const j = JSON.parse((await res.clone().text()).slice(0, 512)); if (j?.error) errCode = String(j.error).slice(0, 80); } catch {}
+    let errCode = "HTTP_401"; try { const j = JSON.parse((await res.clone().text()).slice(0, 512)); if (j?.error) errCode = String(typeof j.error === "object" ? (j.error.code ?? j.error.message ?? "RPC_401") : j.error).slice(0, 80); } catch {}
     const ua = String(req.headers.get("User-Agent") || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 120);
     await db.prepare("INSERT INTO edge_401_audit (worker_name,host,method,path,auth_scheme,error_code,asn,as_org,country,ua_short,created_at_utc) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)").bind("fpp-clearing-bridge", u.hostname.toLowerCase(), req.method, u.pathname.slice(0, 200), scheme, errCode, Number(cf.asn || 0), String(cf.asOrganization || "UNKNOWN").slice(0, 120), String(cf.country || "XX").slice(0, 8), ua, new Date().toISOString()).run();
   } catch {}

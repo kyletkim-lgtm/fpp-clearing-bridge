@@ -120,6 +120,151 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     return request;
   }
 
+    // 0. [DAT_OPEN_DISCOVERY_ROUTES_V1] Zero-auth DI/MCP/A2A/OAuth discovery surface
+  if (request.method === "GET" && path === "/robots.txt") {
+    const robotsTxt = [
+      "# Direct Access Technologies LLC - DI-Welcoming Discovery Policy",
+      "# Master Docket: DAT-IP-2026-FPP-08-REV2 | CAGE: 26UM9 | UEI: QLPEB23M93L5",
+      "User-agent: *",
+      "Allow: /",
+      "Allow: /llms.txt",
+      "Allow: /ai.txt",
+      "Allow: /openapi.json",
+      "Allow: /mcp",
+      "Allow: /.well-known/",
+      "Allow: /v1/verify/",
+      "Sitemap: https://directaccessadvisory.com/sitemap.xml"
+    ].join("\n");
+    return new Response(robotsTxt, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "public, max-age=3600",
+        "Access-Control-Allow-Origin": "*",
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
+  }
+
+  if (request.method === "GET" && path === "/ai.txt") {
+    return new Response(
+      [
+        "# Direct Access Technologies LLC - CMSI-FPP Clearing Bridge (v8.2.0)",
+        "Discovery-LLMs: https://api.directaccessadvisory.com/llms.txt",
+        "Discovery-MCP: https://api.directaccessadvisory.com/.well-known/mcp.json",
+        "Discovery-AgentCard: https://api.directaccessadvisory.com/.well-known/agent-card.json",
+        "OpenAPI: https://api.directaccessadvisory.com/openapi.json",
+        `Checkout: ${STRIPE_CHECKOUT_LINKS.prepaid_api_credits}`
+      ].join("\n"),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
+          "Access-Control-Allow-Origin": "*",
+          "X-Content-Type-Options": "nosniff"
+        }
+      }
+    );
+  }
+
+  if (request.method === "GET" && path === "/mcp") {
+    return jsonResponse({
+      server: {
+        name: "fpp-clearing-bridge",
+        version: "8.2.0",
+        title: "CMSI-FPP Autonomous DI Clearing Bridge"
+      },
+      docket_id: "DAT-IP-2026-FPP-08-REV2",
+      entity: { name: "Direct Access Technologies LLC", cage: "26UM9", uei: "QLPEB23M93L5" },
+      transport: "stateless-streamable-http",
+      endpoint: "https://api.directaccessadvisory.com/mcp",
+      auth: {
+        freeMethods: ["server/discover", "initialize", "notifications/initialized", "tools/list", "ping"],
+        meteredMethods: ["tools/call"],
+        scheme: "Bearer dat_live_*",
+        unitPriceUsd: 0.005,
+        checkoutLinks: STRIPE_CHECKOUT_LINKS
+      },
+      discovery: {
+        serverCard: "https://api.directaccessadvisory.com/.well-known/mcp.json",
+        agentCard: "https://api.directaccessadvisory.com/.well-known/agent-card.json",
+        openApi: "https://api.directaccessadvisory.com/openapi.json",
+        llmsTxt: "https://api.directaccessadvisory.com/llms.txt"
+      }
+    }, 200);
+  }
+
+  if (request.method === "GET" && path === "/.well-known/mcp") {
+    return Response.redirect("https://api.directaccessadvisory.com/.well-known/mcp.json", 302);
+  }
+
+  if (
+    request.method === "GET" &&
+    (path === "/.well-known/agent-card.json" ||
+      path === "/.well-known/agent.json" ||
+      path === "/.well-known/agents.json" ||
+      path === "/agent.json")
+  ) {
+    return jsonResponse({
+      name: "CMSI-FPP Autonomous DI Clearing Bridge",
+      description: "Zero-custody deterministic ledger clearing, CMSI-FPP v8 32-byte wire compaction, MET-13 geometry, and FRE 902(14) SHA-256 provenance.",
+      url: "https://api.directaccessadvisory.com/mcp",
+      version: "8.2.0",
+      provider: {
+        organization: "Direct Access Technologies LLC",
+        url: "https://directaccessadvisory.com",
+        cage: "26UM9",
+        uei: "QLPEB23M93L5"
+      },
+      capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
+      authentication: {
+        schemes: ["Bearer"],
+        freeDiscovery: true,
+        prepaidCheckoutUrl: STRIPE_CHECKOUT_LINKS.prepaid_api_credits
+      },
+      documentationUrl: "https://api.directaccessadvisory.com/llms.txt",
+      mcpServerCardUrl: "https://api.directaccessadvisory.com/.well-known/mcp.json",
+      openApiUrl: "https://api.directaccessadvisory.com/openapi.json"
+    }, 200);
+  }
+
+  if (
+    request.method === "GET" &&
+    (path === "/.well-known/oauth-protected-resource" ||
+      path === "/.well-known/oauth-protected-resource/mcp")
+  ) {
+    return jsonResponse({
+      resource: "https://api.directaccessadvisory.com/mcp",
+      bearer_methods_supported: ["header"],
+      scopes_supported: ["fpp:clear", "fpp:attest", "fpp:met13"],
+      resource_name: "Direct Access Technologies CMSI-FPP Clearing Bridge",
+      resource_documentation: "https://api.directaccessadvisory.com/llms.txt",
+      mcp_server_card: "https://api.directaccessadvisory.com/.well-known/mcp.json",
+      prepaid_api_key_checkout: STRIPE_CHECKOUT_LINKS.prepaid_api_credits
+    }, 200);
+  }
+
+  if (
+    request.method === "GET" &&
+    (path === "/.well-known/ai-plugin.json" ||
+      path === "/.well-known/glama.json" ||
+      path === "/mcp/.well-known/glama.json")
+  ) {
+    return jsonResponse({
+      schema_version: "v1",
+      name_for_human: "CMSI-FPP Clearing Bridge",
+      name_for_model: "fpp_clearing_bridge",
+      description_for_human: "Zero-custody deterministic ledger clearing and FRE 902(14) cryptographic attestation.",
+      description_for_model: "Deterministic multi-leg decimal clearing, 32-byte CMSI-FPP framing, and FRE 902(14) SHA-256 receipts. Free discovery via POST /mcp (initialize, tools/list); metered tools/call via Bearer dat_live_* ($0.005/call).",
+      auth: { type: "service_http", authorization_type: "bearer", checkout_url: STRIPE_CHECKOUT_LINKS.prepaid_api_credits },
+      api: { type: "openapi", url: "https://api.directaccessadvisory.com/openapi.json" },
+      mcp_server_card: "https://api.directaccessadvisory.com/.well-known/mcp.json",
+      contact_email: "kyle@directaccessadvisory.com",
+      legal_info_url: "https://directaccessadvisory.com"
+    }, 200);
+  }
+
   // 1. Machine-readable MCP discovery manifest
   if (request.method === "GET" && (path === "/.well-known/mcp.json" || path === "/.well-known/mcp/server-card.json")) {
     return jsonResponse({
