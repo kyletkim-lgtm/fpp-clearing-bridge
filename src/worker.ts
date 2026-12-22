@@ -1,4 +1,4 @@
-import { handlePublicDiscoveryAndWebhook, authorizeTenantOrMaster } from "./discovery_billing";
+import { handlePublicDiscoveryAndWebhook, refundIfFailedMeteredCall } from "./discovery_billing";
 export interface Env {
   FPP_LEDGER: D1Database;
   API_SHARED_KEY?: string;
@@ -655,7 +655,12 @@ async function exportCsv(){
 async function handleInnerFetch(request: Request, env: Env): Promise<Response> {
   const publicOrAuthGate = await handlePublicDiscoveryAndWebhook(request, env as any);
   if (publicOrAuthGate instanceof Response) return publicOrAuthGate;
-  request = publicOrAuthGate;
+  const gatedReq = publicOrAuthGate;
+  const res = await handleProtectedRoutes(gatedReq, env);
+  return refundIfFailedMeteredCall(env as any, gatedReq, res);
+}
+
+async function handleProtectedRoutes(request: Request, env: Env): Promise<Response> {
 
   if (request.method === "OPTIONS") {
     return new Response(null, {

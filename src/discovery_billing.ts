@@ -339,6 +339,65 @@ function buildOnboardingBody(unitCost: number, errorMsg: string) {
   };
 }
 
+function sanitizeInternalHeaders(headers: Headers): Headers {
+  headers.delete("X-FPP-Authenticated-Tenant");
+  headers.delete("X-FPP-Debited-Key-Hash");
+  headers.delete("X-FPP-Debited-Micro-Units");
+  return headers;
+}
+
+export async function refundIfFailedMeteredCall(
+  env: BillingEnv,
+  request: Request,
+  response: Response
+): Promise<Response> {
+  const keyHash = request.headers.get("X-FPP-Debited-Key-Hash")?.trim() || "";
+  const debitedMicro = Number(request.headers.get("X-FPP-Debited-Micro-Units")?.trim() || "");
+  if (!keyHash || !Number.isFinite(debitedMicro) || debitedMicro <= 0) {
+    return response;
+  }
+
+  let shouldRefund = response.status >= 400;
+  if (!shouldRefund) {
+    const ct = (response.headers.get("Content-Type") || "").toLowerCase();
+    if (ct.includes("application/json")) {
+      try {
+        const parsed = (await response.clone().json()) as { error?: unknown; result?: { isError?: boolean } };
+        if (parsed && (parsed.error !== undefined || parsed.result?.isError === true)) {
+          shouldRefund = true;
+        }
+      } catch {}
+    }
+  }
+
+  const outHeaders = new Headers(response.headers);
+  if (shouldRefund) {
+    try {
+      await env.FPP_LEDGER.prepare(
+        `UPDATE tenant_api_keys
+         SET credit_micro_units = credit_micro_units + ?1,
+             total_frames_cleared = MAX(0, total_frames_cleared - 1),
+             updated_at = ?2
+         WHERE key_hash = ?3`
+      )
+        .bind(Math.trunc(debitedMicro), new Date().toISOString(), keyHash)
+        .run();
+      outHeaders.set("X-FPP-Debited-Micro-Units", "0");
+      outHeaders.set("X-FPP-Credit-Refunded", "true");
+    } catch {
+      outHeaders.set("X-FPP-Credit-Refunded", "pending_manual_review");
+    }
+  } else {
+    outHeaders.set("X-FPP-Debited-Micro-Units", String(Math.trunc(debitedMicro)));
+  }
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: outHeaders
+  });
+}
+
 export async function handlePublicDiscoveryAndWebhook(request: Request, env: BillingEnv): Promise<Response | Request> {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -760,21 +819,31 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     <p class="meta">Direct Access Technologies LLC | CAGE: 26UM9 | UEI: QLPEB23M93L5</p>
     <p id="status">Claiming one-time API key from Checkout session...</p>
     <div id="result" style="display:none;">
-      <p><strong>Tenant ID:</strong> <span id="tenant"></span> | <strong>Credited Micro-Units:</strong> <span id="credits"></span></p>
-      <p><strong>Bearer API Key (shown once — save now):</strong></p>
-      <pre id="apikey"></pre>
-      <button id="copyKeyBtn" type="button">Copy Bearer Key</button>
-      <p style="margin-top:20px;"><strong>Drop-In <code>mcp.json</code> Configuration (Cursor / Windsurf / Cline / Claude):</strong></p>
-      <pre id="mcpjson"></pre>
-      <button id="copyMcpBtn" type="button">Copy mcp.json</button>
+      <p><strong>Tenant ID:</strong> <span id="tenant"></span> | <strong>Credited Micro-Units:</strong> <span id="credits"></span><span id="balanceWrap" style="display:none;"> | <strong>Current Balance:</strong> <span id="balance"></span></span></p>
+      <div id="newKeySection">
+        <p><strong>Bearer API Key (shown once — save now):</strong></p>
+        <pre id="apikey"></pre>
+        <button id="copyKeyBtn" type="button">Copy Bearer Key</button>
+        <p style="margin-top:20px;"><strong>Drop-In <code>mcp.json</code> Configuration (Cursor / Windsurf / Cline / Claude):</strong></p>
+        <pre id="mcpjson"></pre>
+        <button id="copyMcpBtn" type="button">Copy mcp.json</button>
+      </div>
+      <p id="topupNotice" style="display:none;color:#a7f3d0;"></p>
     </div>
   </div>
   <script>
-    document.getElementById("copyKeyBtn").addEventListener("click", () => {
-      navigator.clipboard.writeText(document.getElementById("apikey").textContent || "");
+    const flashCopy = (btn, text) => {
+      const orig = btn.textContent;
+      navigator.clipboard.writeText(text).then(() => {
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = orig; }, 1500);
+      }).catch(() => {});
+    };
+    document.getElementById("copyKeyBtn").addEventListener("click", (e) => {
+      flashCopy(e.currentTarget, document.getElementById("apikey").textContent || "");
     });
-    document.getElementById("copyMcpBtn").addEventListener("click", () => {
-      navigator.clipboard.writeText(document.getElementById("mcpjson").textContent || "");
+    document.getElementById("copyMcpBtn").addEventListener("click", (e) => {
+      flashCopy(e.currentTarget, document.getElementById("mcpjson").textContent || "");
     });
     (async () => {
       const params = new URLSearchParams(window.location.search);
@@ -797,20 +866,32 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           statusEl.textContent = "Claim status (" + res.status + "): " + (data.error || "Unable to claim key.");
           return;
         }
-        statusEl.textContent = "Provisioned and active. Plaintext key purged from server storage.";
         document.getElementById("tenant").textContent = String(data.tenantId || "");
         document.getElementById("credits").textContent = String(data.creditedMicroUnits || "");
-        document.getElementById("apikey").textContent = String(data.apiKey || "");
-        document.getElementById("mcpjson").textContent = JSON.stringify({
-          mcpServers: {
-            "fpp-clearing-bridge": {
-              url: "https://api.directaccessadvisory.com/mcp",
-              headers: {
-                Authorization: "Bearer " + String(data.apiKey || "")
+        if (data.currentCreditMicroUnits !== undefined && data.currentCreditMicroUnits !== null) {
+          document.getElementById("balance").textContent = String(data.currentCreditMicroUnits);
+          document.getElementById("balanceWrap").style.display = "inline";
+        }
+        if (data.mode === "TOPPED_UP_EXISTING_KEY" || !data.apiKey) {
+          statusEl.textContent = "Existing API key topped up and active.";
+          document.getElementById("newKeySection").style.display = "none";
+          const t = document.getElementById("topupNotice");
+          t.textContent = String(data.notice || "Keep using your existing dat_live_* Bearer API key; no new key was minted.");
+          t.style.display = "block";
+        } else {
+          statusEl.textContent = "Provisioned and active. Plaintext key purged from server storage.";
+          document.getElementById("apikey").textContent = String(data.apiKey || "");
+          document.getElementById("mcpjson").textContent = JSON.stringify({
+            mcpServers: {
+              "fpp-clearing-bridge": {
+                url: "https://api.directaccessadvisory.com/mcp",
+                headers: {
+                  Authorization: "Bearer " + String(data.apiKey || "")
+                }
               }
             }
-          }
-        }, null, 2);
+          }, null, 2);
+        }
         document.getElementById("result").style.display = "block";
       } catch (err) {
         statusEl.textContent = "Network error claiming key: " + (err && err.message ? err.message : "unknown");
@@ -884,9 +965,33 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       );
     }
 
+    if (claim.raw_api_key === "EXISTING_ACTIVE_KEY_TOPPED_UP") {
+      const bal = await env.FPP_LEDGER.prepare(
+        "SELECT credit_micro_units FROM tenant_api_keys WHERE tenant_id = ?1 ORDER BY updated_at DESC LIMIT 1"
+      )
+        .bind(claim.tenant_id)
+        .first<{ credit_micro_units: number }>();
+      return jsonResponse(
+        {
+          docket: BRIDGE_DOCKET_ID,
+          mode: "TOPPED_UP_EXISTING_KEY",
+          tenantId: claim.tenant_id,
+          apiKey: null,
+          creditedMicroUnits: claim.credited_micro_units,
+          currentCreditMicroUnits: bal?.credit_micro_units ?? null,
+          mcpEndpoint: "https://api.directaccessadvisory.com/mcp",
+          restEndpoint: "https://api.directaccessadvisory.com/v1/balance",
+          notice: "Credits added to your existing active dat_live_* API key. Keep using your current key; no new key was minted."
+        },
+        200,
+        NO_STORE_HEADERS
+      );
+    }
+
     return jsonResponse(
       {
         docket: BRIDGE_DOCKET_ID,
+        mode: "PROVISIONED_NEW_KEY",
         tenantId: claim.tenant_id,
         apiKey: claim.raw_api_key,
         creditedMicroUnits: claim.credited_micro_units,
@@ -1351,7 +1456,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       return jsonResponse({ jsonrpc: "2.0", id: rpcId, result: { prompts: [] } }, 200);
     }
     if (rpcMethod === "initialize" || rpcMethod === "tools/list") {
-      const discoveryHeaders = new Headers(request.headers);
+      const discoveryHeaders = sanitizeInternalHeaders(new Headers(request.headers));
       if (env.API_SHARED_KEY) {
         discoveryHeaders.set("Authorization", `Bearer ${env.API_SHARED_KEY}`);
       }
@@ -1372,8 +1477,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
   if (env.API_SHARED_KEY) {
     const [tokenDigest, masterDigest] = await Promise.all([sha256Hex(token), sha256Hex(env.API_SHARED_KEY)]);
     if (timingSafeEqualHex(tokenDigest, masterDigest)) {
-      const masterHeaders = new Headers(request.headers);
-      masterHeaders.delete("X-FPP-Authenticated-Tenant");
+      const masterHeaders = sanitizeInternalHeaders(new Headers(request.headers));
       return rebuildForwardedRequest(masterHeaders);
     }
   }
@@ -1458,11 +1562,13 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         .run();
     }
 
-    const forwardedHeaders = new Headers(request.headers);
+    const forwardedHeaders = sanitizeInternalHeaders(new Headers(request.headers));
     if (env.API_SHARED_KEY) {
       forwardedHeaders.set("Authorization", `Bearer ${env.API_SHARED_KEY}`);
     }
     forwardedHeaders.set("X-FPP-Authenticated-Tenant", row.tenant_id);
+    forwardedHeaders.set("X-FPP-Debited-Key-Hash", keyHash);
+    forwardedHeaders.set("X-FPP-Debited-Micro-Units", String(Math.trunc(unitCost)));
     return rebuildForwardedRequest(forwardedHeaders);
   }
 
