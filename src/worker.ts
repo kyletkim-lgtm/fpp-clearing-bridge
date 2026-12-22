@@ -740,7 +740,12 @@ async function handleInnerFetch(request: Request, env: Env): Promise<Response> {
 
   try {
     if (request.method === "GET" && url.pathname === "/v1/billing/export") {
-      const tenantId = url.searchParams.get("tenantId")?.trim();
+      const authTenant = request.headers.get("X-FPP-Authenticated-Tenant")?.trim();
+      const requestedTenant = url.searchParams.get("tenantId")?.trim();
+      if (authTenant && requestedTenant && requestedTenant !== authTenant) {
+        return jsonResponse({ error: "Forbidden: tenantId does not match authenticated API key" }, 403);
+      }
+      const tenantId = authTenant || requestedTenant;
       const period = (url.searchParams.get("period") || new Date().toISOString().slice(0, 7)).trim();
       const format = (url.searchParams.get("format") || "json").trim().toLowerCase();
       const unitMicroUsd = BigInt(env.UNIT_PRICE_MICRO_USD || "5000");

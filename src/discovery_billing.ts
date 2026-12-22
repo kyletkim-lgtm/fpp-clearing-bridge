@@ -1,6 +1,6 @@
 export interface BillingEnv {
   FPP_LEDGER: D1Database;
-  API_SHARED_KEY: string;
+  API_SHARED_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   REQUIRE_PAYMENT_GATE?: string;
   UNIT_PRICE_MICRO_USD?: string;
@@ -18,14 +18,39 @@ const NO_STORE_HEADERS: Record<string, string> = {
   "Pragma": "no-cache"
 };
 
+const BRIDGE_DOCKET_ID = "DAT-IP-2026-FPP-08-REV2";
+const BRIDGE_VAULT_GENESIS_SHA256 = "a7f3c9e2b1d40856a9e34c7180fd12a95c8e41207b63f5d90182ce45ab78e019";
+const BRIDGE_MICRO_UNITS_PER_CENT = 10000;
+const BRIDGE_ALLOWED_INVOICE_REASONS = new Set(["subscription_cycle", "subscription_update", "manual"]);
+
+const WWW_AUTH_BEARER =
+  'Bearer realm="fpp-clearing-bridge", resource_metadata="https://api.directaccessadvisory.com/.well-known/oauth-protected-resource"';
+
+function withHeadSupport(request: Request, response: Response): Response {
+  if (request.method !== "HEAD") return response;
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers
+  });
+}
+
+function methodNotAllowed(allow: string): Response {
+  return jsonResponse(
+    { error: "Method Not Allowed", allowed: allow.split(",").map((m) => m.trim()) },
+    405,
+    { Allow: allow }
+  );
+}
+
 function jsonResponse(payload: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(payload, null, 2), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, Stripe-Signature, Mcp-Method, Mcp-Name",
+      "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, Stripe-Signature, Mcp-Method, Mcp-Name, MCP-Protocol-Version",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
       ...extraHeaders
@@ -91,12 +116,6 @@ async function verifyStripeSignature(rawBody: string, sigHeader: string, secret:
 
   return v1Sigs.some((candidate) => timingSafeEqualHex(candidate, expectedHex));
 }
-
-// [DAT_BRIDGE_FRE902_RECURRING_V1] Unified FRE 902(14) Evidence Chain & Recurring Top-Up Helpers
-const BRIDGE_DOCKET_ID = "DAT-IP-2026-FPP-08-REV2";
-const BRIDGE_VAULT_GENESIS_SHA256 = "a7f3c9e2b1d40856a9e34c7180fd12a95c8e41207b63f5d90182ce45ab78e019";
-const BRIDGE_MICRO_UNITS_PER_CENT = 10000; // $0.01 = 10,000 micro_units (2 frames @ $0.005/frame)
-const BRIDGE_ALLOWED_INVOICE_REASONS = new Set(["subscription_cycle", "subscription_update", "manual"]);
 
 interface StripeWebhookObject {
   id?: string;
@@ -269,36 +288,97 @@ async function resolveBridgeTenantId(
   }
   return null;
 }
+
+function isUniqueConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /UNIQUE constraint failed/i.test(msg);
+}
+
+function buildX402Payload(url: string, unitCost: number, tenantId: string, remainingMicroUnits: number): string {
+  const x402Req = {
+    x402Version: 2,
+    error: "Payment Required: Prepaid micro-unit balance exhausted",
+    resource: {
+      url,
+      description: `CMSI-FPP metered clearing call ($${(unitCost / 1_000_000).toFixed(3)} / ${unitCost} micro-USD)`,
+      mimeType: "application/json"
+    },
+    accepts: [
+      {
+        scheme: "dat-prepaid-or-stripe",
+        network: "fiat:usd",
+        amount: String(unitCost),
+        asset: "MICRO_USD",
+        payTo: STRIPE_CHECKOUT_LINKS.prepaid_api_credits,
+        extra: {
+          tenantId,
+          remainingMicroUnits,
+          humanCheckoutUrl: STRIPE_CHECKOUT_LINKS.prepaid_api_credits
+        }
+      }
+    ]
+  };
+  return btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(x402Req))));
+}
+
+function buildOnboardingBody(unitCost: number, errorMsg: string) {
+  return {
+    error: errorMsg,
+    note: "MCP server/discover, initialize, notifications/initialized, ping, tools/list, resources/list, and prompts/list require no auth on this endpoint; tools/call and POST /v1/balance require Bearer dat_live_* ($0.005/call). For free stateless encode/verify/quote tools, use https://directaccessadvisory.com/mcp.",
+    unitPriceMicroUsd: unitCost,
+    unitPriceUsd: unitCost / 1_000_000,
+    framesPer25Usd: Math.floor(25_000_000 / Math.max(1, unitCost)),
+    freeHandshakeMcp: "https://directaccessadvisory.com/mcp",
+    freeVerifyEndpoint: "https://directaccessadvisory.com/api/v1/fpp/verify",
+    freeQuoteEndpoint: "https://directaccessadvisory.com/api/v1/fpp/quote",
+    onboardingCheckoutLinks: STRIPE_CHECKOUT_LINKS,
+    browserSuccessEndpoint: "https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}",
+    claimEndpoint: "https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}",
+    discovery: "https://api.directaccessadvisory.com/.well-known/mcp.json",
+    oauthProtectedResource: "https://api.directaccessadvisory.com/.well-known/oauth-protected-resource"
+  };
+}
+
 export async function handlePublicDiscoveryAndWebhook(request: Request, env: BillingEnv): Promise<Response | Request> {
   const url = new URL(request.url);
   const path = url.pathname;
+  const isGetOrHead = request.method === "GET" || request.method === "HEAD";
+  const unitCost = Number(env.UNIT_PRICE_MICRO_USD || "5000");
 
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
       headers: {
         "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization, Stripe-Signature, Mcp-Method, Mcp-Name"
+        "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, Stripe-Signature, Mcp-Method, Mcp-Name, MCP-Protocol-Version"
       }
     });
   }
 
   // 0. Hosted square SVG icon for MCP Registry & agent directories
-  if (request.method === "GET" && path === "/icon.svg") {
+  if (isGetOrHead && path === "/icon.svg") {
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128"><rect width="128" height="128" rx="24" fill="#0B0F17"/><circle cx="64" cy="64" r="44" fill="none" stroke="#38BDF8" stroke-width="6"/><polygon points="64,24 98,84 30,84" fill="none" stroke="#34D399" stroke-width="5"/><circle cx="64" cy="64" r="8" fill="#38BDF8"/></svg>`;
-    return new Response(svg, {
-      status: 200,
-      headers: { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*" }
-    });
+    return withHeadSupport(
+      request,
+      new Response(svg, {
+        status: 200,
+        headers: {
+          "Content-Type": "image/svg+xml; charset=utf-8",
+          "Cache-Control": "public, max-age=86400",
+          "Access-Control-Allow-Origin": "*"
+        }
+      })
+    );
   }
-  // 0b. Public front-door console (GET /) passthrough to worker.ts CONSOLE_HTML
-  if (request.method === "GET" && path === "/") {
+
+  // 0b. Public front-door console (GET/HEAD /) passthrough to worker.ts CONSOLE_HTML
+  if (isGetOrHead && path === "/") {
     return request;
   }
 
-    // 0. [DAT_OPEN_DISCOVERY_ROUTES_V1] Zero-auth DI/MCP/A2A/OAuth discovery surface
-  if (request.method === "GET" && path === "/robots.txt") {
+  // 0c. Zero-auth DI/MCP/A2A/TDM discovery surface
+  if (isGetOrHead && path === "/robots.txt") {
     const robotsTxt = [
       "# Direct Access Technologies LLC - DI-Welcoming Discovery Policy",
       "# Master Docket: DAT-IP-2026-FPP-08-REV2 | CAGE: 26UM9 | UEI: QLPEB23M93L5",
@@ -312,28 +392,9 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       "Allow: /v1/verify/",
       "Sitemap: https://directaccessadvisory.com/sitemap.xml"
     ].join("\n");
-    return new Response(robotsTxt, {
-      status: 200,
-      headers: {
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "public, max-age=3600",
-        "Access-Control-Allow-Origin": "*",
-        "X-Content-Type-Options": "nosniff"
-      }
-    });
-  }
-
-  if (request.method === "GET" && path === "/ai.txt") {
-    return new Response(
-      [
-        "# Direct Access Technologies LLC - CMSI-FPP Clearing Bridge (v8.2.0)",
-        "Discovery-LLMs: https://api.directaccessadvisory.com/llms.txt",
-        "Discovery-MCP: https://api.directaccessadvisory.com/.well-known/mcp.json",
-        "Discovery-AgentCard: https://api.directaccessadvisory.com/.well-known/agent-card.json",
-        "OpenAPI: https://api.directaccessadvisory.com/openapi.json",
-        `Checkout: ${STRIPE_CHECKOUT_LINKS.prepaid_api_credits}`
-      ].join("\n"),
-      {
+    return withHeadSupport(
+      request,
+      new Response(robotsTxt, {
         status: 200,
         headers: {
           "Content-Type": "text/plain; charset=utf-8",
@@ -341,210 +402,307 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           "Access-Control-Allow-Origin": "*",
           "X-Content-Type-Options": "nosniff"
         }
-      }
+      })
     );
   }
 
-  if (request.method === "GET" && path === "/mcp") {
-    return jsonResponse({
-      server: {
-        name: "fpp-clearing-bridge",
-        version: "8.2.0",
-        title: "CMSI-FPP Autonomous DI Clearing Bridge"
-      },
-      docket_id: "DAT-IP-2026-FPP-08-REV2",
-      entity: { name: "Direct Access Technologies LLC", cage: "26UM9", uei: "QLPEB23M93L5" },
-      transport: "stateless-streamable-http",
-      endpoint: "https://api.directaccessadvisory.com/mcp",
-      auth: {
-        freeMethods: ["server/discover", "initialize", "notifications/initialized", "tools/list", "ping"],
-        meteredMethods: ["tools/call"],
-        scheme: "Bearer dat_live_*",
-        unitPriceUsd: 0.005,
-        checkoutLinks: STRIPE_CHECKOUT_LINKS
-      },
-      discovery: {
-        serverCard: "https://api.directaccessadvisory.com/.well-known/mcp.json",
-        agentCard: "https://api.directaccessadvisory.com/.well-known/agent-card.json",
-        openApi: "https://api.directaccessadvisory.com/openapi.json",
-        llmsTxt: "https://api.directaccessadvisory.com/llms.txt"
-      }
-    }, 200);
+  if (isGetOrHead && path === "/sitemap.xml") {
+    return Response.redirect("https://directaccessadvisory.com/sitemap.xml", 301);
   }
 
-  if (request.method === "GET" && path === "/.well-known/mcp") {
+  if (isGetOrHead && path === "/ai.txt") {
+    return withHeadSupport(
+      request,
+      new Response(
+        [
+          "# Direct Access Technologies LLC - CMSI-FPP Clearing Bridge (v8.2.0)",
+          "Discovery-LLMs: https://api.directaccessadvisory.com/llms.txt",
+          "Discovery-MCP: https://api.directaccessadvisory.com/.well-known/mcp.json",
+          "Discovery-AgentCard: https://api.directaccessadvisory.com/.well-known/agent-card.json",
+          "OpenAPI: https://api.directaccessadvisory.com/openapi.json",
+          `Checkout: ${STRIPE_CHECKOUT_LINKS.prepaid_api_credits}`
+        ].join("\n"),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "public, max-age=3600",
+            "Access-Control-Allow-Origin": "*",
+            "X-Content-Type-Options": "nosniff"
+          }
+        }
+      )
+    );
+  }
+
+  if (isGetOrHead && path === "/.well-known/tdmrep.json") {
+    return withHeadSupport(
+      request,
+      jsonResponse([{ location: "/", "tdm-reservation": 0 }], 200, { "Cache-Control": "public, max-age=3600" })
+    );
+  }
+
+  if (isGetOrHead && path === "/mcp") {
+    return withHeadSupport(
+      request,
+      jsonResponse(
+        {
+          server: {
+            name: "fpp-clearing-bridge",
+            version: "8.2.0",
+            title: "CMSI-FPP Autonomous DI Clearing Bridge"
+          },
+          docket_id: BRIDGE_DOCKET_ID,
+          entity: { name: "Direct Access Technologies LLC", cage: "26UM9", uei: "QLPEB23M93L5" },
+          transport: "stateless-streamable-http",
+          endpoint: "https://api.directaccessadvisory.com/mcp",
+          auth: {
+            freeMethods: [
+              "server/discover",
+              "initialize",
+              "notifications/initialized",
+              "tools/list",
+              "resources/list",
+              "resources/templates/list",
+              "prompts/list",
+              "ping"
+            ],
+            meteredMethods: ["tools/call"],
+            scheme: "Bearer dat_live_*",
+            unitPriceUsd: unitCost / 1_000_000,
+            checkoutLinks: STRIPE_CHECKOUT_LINKS
+          },
+          discovery: {
+            serverCard: "https://api.directaccessadvisory.com/.well-known/mcp.json",
+            agentCard: "https://api.directaccessadvisory.com/.well-known/agent-card.json",
+            oauthProtectedResource: "https://api.directaccessadvisory.com/.well-known/oauth-protected-resource",
+            openApi: "https://api.directaccessadvisory.com/openapi.json",
+            llmsTxt: "https://api.directaccessadvisory.com/llms.txt"
+          }
+        },
+        200
+      )
+    );
+  }
+
+  if (isGetOrHead && path === "/.well-known/mcp") {
     return Response.redirect("https://api.directaccessadvisory.com/.well-known/mcp.json", 302);
   }
 
   if (
-    request.method === "GET" &&
+    isGetOrHead &&
     (path === "/.well-known/agent-card.json" ||
       path === "/.well-known/agent.json" ||
       path === "/.well-known/agents.json" ||
       path === "/agent.json")
   ) {
-    return jsonResponse({
-      name: "CMSI-FPP Autonomous DI Clearing Bridge",
-      description: "Zero-custody deterministic ledger clearing, CMSI-FPP v8 32-byte wire compaction, MET-13 geometry, and FRE 902(14) SHA-256 provenance.",
-      url: "https://api.directaccessadvisory.com/mcp",
-      version: "8.2.0",
-      provider: {
-        organization: "Direct Access Technologies LLC",
-        url: "https://directaccessadvisory.com",
-        cage: "26UM9",
-        uei: "QLPEB23M93L5"
-      },
-      capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
-      authentication: {
-        schemes: ["Bearer"],
-        freeDiscovery: true,
-        prepaidCheckoutUrl: STRIPE_CHECKOUT_LINKS.prepaid_api_credits
-      },
-      documentationUrl: "https://api.directaccessadvisory.com/llms.txt",
-      mcpServerCardUrl: "https://api.directaccessadvisory.com/.well-known/mcp.json",
-      openApiUrl: "https://api.directaccessadvisory.com/openapi.json"
-    }, 200);
+    return withHeadSupport(
+      request,
+      jsonResponse(
+        {
+          name: "CMSI-FPP Autonomous DI Clearing Bridge",
+          description:
+            "Zero-custody deterministic ledger clearing, CMSI-FPP v8 32-byte wire compaction, MET-13 geometry, and FRE 902(14) SHA-256 provenance.",
+          url: "https://api.directaccessadvisory.com/mcp",
+          version: "8.2.0",
+          provider: {
+            organization: "Direct Access Technologies LLC",
+            url: "https://directaccessadvisory.com",
+            cage: "26UM9",
+            uei: "QLPEB23M93L5"
+          },
+          capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
+          authentication: {
+            schemes: ["Bearer"],
+            freeDiscovery: true,
+            prepaidCheckoutUrl: STRIPE_CHECKOUT_LINKS.prepaid_api_credits
+          },
+          documentationUrl: "https://api.directaccessadvisory.com/llms.txt",
+          mcpServerCardUrl: "https://api.directaccessadvisory.com/.well-known/mcp.json",
+          openApiUrl: "https://api.directaccessadvisory.com/openapi.json"
+        },
+        200
+      )
+    );
   }
 
   if (
-    request.method === "GET" &&
+    isGetOrHead &&
     (path === "/.well-known/oauth-protected-resource" ||
       path === "/.well-known/oauth-protected-resource/mcp")
   ) {
-    return jsonResponse({
-      resource: "https://api.directaccessadvisory.com/mcp",
-      bearer_methods_supported: ["header"],
-      scopes_supported: ["fpp:clear", "fpp:attest", "fpp:met13"],
-      resource_name: "Direct Access Technologies CMSI-FPP Clearing Bridge",
-      resource_documentation: "https://api.directaccessadvisory.com/llms.txt",
-      mcp_server_card: "https://api.directaccessadvisory.com/.well-known/mcp.json",
-      prepaid_api_key_checkout: STRIPE_CHECKOUT_LINKS.prepaid_api_credits
-    }, 200);
+    return withHeadSupport(
+      request,
+      jsonResponse(
+        {
+          resource: "https://api.directaccessadvisory.com/mcp",
+          bearer_methods_supported: ["header"],
+          scopes_supported: ["fpp:clear", "fpp:attest", "fpp:met13"],
+          resource_name: "Direct Access Technologies CMSI-FPP Clearing Bridge",
+          resource_documentation: "https://api.directaccessadvisory.com/llms.txt",
+          mcp_server_card: "https://api.directaccessadvisory.com/.well-known/mcp.json",
+          prepaid_api_key_checkout: STRIPE_CHECKOUT_LINKS.prepaid_api_credits
+        },
+        200
+      )
+    );
   }
 
   if (
-    request.method === "GET" &&
+    isGetOrHead &&
     (path === "/.well-known/ai-plugin.json" ||
       path === "/.well-known/glama.json" ||
       path === "/mcp/.well-known/glama.json")
   ) {
-    return jsonResponse({
-      schema_version: "v1",
-      name_for_human: "CMSI-FPP Clearing Bridge",
-      name_for_model: "fpp_clearing_bridge",
-      description_for_human: "Zero-custody deterministic ledger clearing and FRE 902(14) cryptographic attestation.",
-      description_for_model: "Deterministic multi-leg decimal clearing, 32-byte CMSI-FPP framing, and FRE 902(14) SHA-256 receipts. Free discovery via POST /mcp (initialize, tools/list); metered tools/call via Bearer dat_live_* ($0.005/call).",
-      auth: { type: "service_http", authorization_type: "bearer", checkout_url: STRIPE_CHECKOUT_LINKS.prepaid_api_credits },
-      api: { type: "openapi", url: "https://api.directaccessadvisory.com/openapi.json" },
-      mcp_server_card: "https://api.directaccessadvisory.com/.well-known/mcp.json",
-      contact_email: "kyle@directaccessadvisory.com",
-      legal_info_url: "https://directaccessadvisory.com"
-    }, 200);
+    return withHeadSupport(
+      request,
+      jsonResponse(
+        {
+          schema_version: "v1",
+          name_for_human: "CMSI-FPP Clearing Bridge",
+          name_for_model: "fpp_clearing_bridge",
+          description_for_human: "Zero-custody deterministic ledger clearing and FRE 902(14) cryptographic attestation.",
+          description_for_model:
+            "Deterministic multi-leg decimal clearing, 32-byte CMSI-FPP framing, and FRE 902(14) SHA-256 receipts. Free discovery via POST /mcp (server/discover, initialize, tools/list); metered tools/call via Bearer dat_live_* ($0.005/call).",
+          auth: { type: "service_http", authorization_type: "bearer", checkout_url: STRIPE_CHECKOUT_LINKS.prepaid_api_credits },
+          api: { type: "openapi", url: "https://api.directaccessadvisory.com/openapi.json" },
+          mcp_server_card: "https://api.directaccessadvisory.com/.well-known/mcp.json",
+          contact_email: "kyle@directaccessadvisory.com",
+          legal_info_url: "https://directaccessadvisory.com"
+        },
+        200
+      )
+    );
   }
 
-  // 1. Machine-readable MCP discovery manifest
-  if (request.method === "GET" && (path === "/.well-known/mcp.json" || path === "/.well-known/mcp/server-card.json")) {
-    return jsonResponse({
-      $schema: "https://modelcontextprotocol.io/schemas/server-card/v1.0",
-      version: "1.0",
-      protocolVersion: "2026-07-28",
-      supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05"],
-      serverInfo: {
-        name: "fpp-clearing-bridge",
-        version: "8.2.0",
-        description: "CMSI-FPP Zero-Custody Deterministic Multi-Leg Ledger Clearing & FRE 902(14) Attestation Engine (Docket: DAT-IP-2026-FPP-08-REV2)",
-        provider: {
-          name: "Direct Access Technologies LLC",
-          cage: "26UM9",
-          uei: "QLPEB23M93L5",
-          contact: "kyle@directaccessadvisory.com"
-        }
-      },
-      transport: {
-        type: "streamable-http",
-        endpoint: "https://api.directaccessadvisory.com/mcp",
-        supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2024-11-05"],
-        discoveryAuth: "NONE",
-        toolsCallAuth: "BEARER_DAT_LIVE_METERED"
-      },
-      freeHandshake: {
-        auth: "NONE",
-        mcpEndpoint: "https://directaccessadvisory.com/mcp",
-        supportedProtocolVersions: ["2026-07-28", "2025-11-25"],
-        verifyEndpoint: "https://directaccessadvisory.com/api/v1/fpp/verify",
-        quoteEndpoint: "https://directaccessadvisory.com/api/v1/fpp/quote",
-        openapiUrl: "https://directaccessadvisory.com/openapi.json",
-        tools: ["fpp_verify_frame", "fpp_encode_frame", "fpp_clear_quote"]
-      },
-      compliance: {
-        custodyModel: "ZERO_CUSTODY_ATTESTATION_ONLY",
-        evidentiaryStandard: "FRE 902(14) SHA-256 + 32-Byte Little-Endian Micro-Header (Magic=0x434D5349, Ver=0x0008)",
-        publicVerifierEndpoint: "https://api.directaccessadvisory.com/v1/verify/{sha256_hash}"
-      },
-      billing: {
-        unitPriceMicroUsd: Number(env.UNIT_PRICE_MICRO_USD || "5000"),
-        checkoutLinks: STRIPE_CHECKOUT_LINKS,
-        browserHandoffEndpoint: "https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}",
-        keyClaimEndpoint: "https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}",
-        webhookEndpoint: "https://api.directaccessadvisory.com/v1/billing/webhook",
-        atomicSessionStatusEndpoint: "https://directaccessadvisory.com/api/v1/fpp/session?batch_id={BATCH_ID}",
-        checkoutRefreshEndpoint: "https://directaccessadvisory.com/api/v1/fpp/checkout/refresh"
-      },
-      solverNodes: {
-        node1_atomicFinancialEdi: "balance_ledger_frame",
-        node2_cmsiFppWireCompaction: "pack_cmsi_fpp_frame",
-        node3_met13VolumetricLattice: "compute_met13_lattice",
-        node4_defenseSurvivabilityHub: "https://directaccessadvisory.com/mitre-hub",
-        node5_fre902_14ProvenanceSeal: "attest_fre_902_14"
-      },
-      tools: [
-        {
-          name: "balance_ledger_frame",
-          description: "Node 1 (Atomic Financial EDI): Zero-float multi-leg payout rounding & non-negative parity carryover clearing with FRE 902(14) SHA-256 audit proofs."
+  // 1. Machine-readable MCP discovery manifest (includes /mcp/server-card alias)
+  if (
+    isGetOrHead &&
+    (path === "/.well-known/mcp.json" ||
+      path === "/.well-known/mcp/server-card.json" ||
+      path === "/mcp/server-card")
+  ) {
+    return withHeadSupport(
+      request,
+      jsonResponse({
+        $schema: "https://modelcontextprotocol.io/schemas/server-card/v1.0",
+        version: "1.0",
+        protocolVersion: "2026-07-28",
+        supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05"],
+        serverInfo: {
+          name: "fpp-clearing-bridge",
+          version: "8.2.0",
+          description:
+            "CMSI-FPP Zero-Custody Deterministic Multi-Leg Ledger Clearing & FRE 902(14) Attestation Engine (Docket: DAT-IP-2026-FPP-08-REV2)",
+          provider: {
+            name: "Direct Access Technologies LLC",
+            cage: "26UM9",
+            uei: "QLPEB23M93L5",
+            contact: "kyle@directaccessadvisory.com"
+          }
         },
-        {
-          name: "pack_cmsi_fpp_frame",
-          description: "Node 2 (CMSI-FPP Wire Compaction): Deterministic 32-byte Little-Endian micro-header (Magic=0x434D5349, Ver=0x0008) and Q1.15 / UQ1.7 telemetry frame encoder."
+        transport: {
+          type: "streamable-http",
+          endpoint: "https://api.directaccessadvisory.com/mcp",
+          supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2024-11-05"],
+          discoveryAuth: "NONE",
+          toolsCallAuth: "BEARER_DAT_LIVE_METERED"
         },
-        {
-          name: "compute_met13_lattice",
-          description: "Node 3 (Volumetric Spatial Geometry): Deterministic MET-13 / Golden Ratio (phi) 13-node icosahedral lattice & bounding-tensor solver."
+        freeHandshake: {
+          auth: "NONE",
+          mcpEndpoint: "https://directaccessadvisory.com/mcp",
+          supportedProtocolVersions: ["2026-07-28", "2025-11-25"],
+          verifyEndpoint: "https://directaccessadvisory.com/api/v1/fpp/verify",
+          quoteEndpoint: "https://directaccessadvisory.com/api/v1/fpp/quote",
+          openapiUrl: "https://directaccessadvisory.com/openapi.json",
+          tools: ["fpp_verify_frame", "fpp_encode_frame", "fpp_clear_quote"]
         },
-        {
-          name: "attest_fre_902_14",
-          description: "Node 5 (FRE 902(14) Provenance): Standalone deterministic SHA-256 cryptographic timestamp & D1 ledger seal verifiable via /v1/verify/{hash}."
-        }
-      ]
-    });
+        compliance: {
+          custodyModel: "ZERO_CUSTODY_ATTESTATION_ONLY",
+          evidentiaryStandard: "FRE 902(14) SHA-256 + 32-Byte Little-Endian Micro-Header (Magic=0x434D5349, Ver=0x0008)",
+          publicVerifierEndpoint: "https://api.directaccessadvisory.com/v1/verify/{sha256_hash}"
+        },
+        billing: {
+          unitPriceMicroUsd: unitCost,
+          checkoutLinks: STRIPE_CHECKOUT_LINKS,
+          browserHandoffEndpoint: "https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}",
+          keyClaimEndpoint: "https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}",
+          webhookEndpoint: "https://api.directaccessadvisory.com/v1/billing/webhook",
+          atomicSessionStatusEndpoint: "https://directaccessadvisory.com/api/v1/fpp/session?batch_id={BATCH_ID}",
+          checkoutRefreshEndpoint: "https://directaccessadvisory.com/api/v1/fpp/checkout/refresh"
+        },
+        solverNodes: {
+          node1_atomicFinancialEdi: "balance_ledger_frame",
+          node2_cmsiFppWireCompaction: "pack_cmsi_fpp_frame",
+          node3_met13VolumetricLattice: "compute_met13_lattice",
+          node4_defenseSurvivabilityHub: "https://directaccessadvisory.com/mitre-hub",
+          node5_fre902_14ProvenanceSeal: "attest_fre_902_14"
+        },
+        tools: [
+          {
+            name: "balance_ledger_frame",
+            description:
+              "Node 1 (Atomic Financial EDI): Zero-float multi-leg payout rounding & non-negative parity carryover clearing with FRE 902(14) SHA-256 audit proofs."
+          },
+          {
+            name: "pack_cmsi_fpp_frame",
+            description:
+              "Node 2 (CMSI-FPP Wire Compaction): Deterministic 32-byte Little-Endian micro-header (Magic=0x434D5349, Ver=0x0008) and Q1.15 / UQ1.7 telemetry frame encoder."
+          },
+          {
+            name: "compute_met13_lattice",
+            description:
+              "Node 3 (Volumetric Spatial Geometry): Deterministic MET-13 / Golden Ratio (phi) 13-node icosahedral lattice & bounding-tensor solver."
+          },
+          {
+            name: "attest_fre_902_14",
+            description:
+              "Node 5 (FRE 902(14) Provenance): Standalone deterministic SHA-256 cryptographic timestamp & D1 ledger seal verifiable via /v1/verify/{hash}."
+          }
+        ]
+      })
+    );
   }
 
   // 2. OpenAPI 3.1 specification
-  if (request.method === "GET" && path === "/openapi.json") {
-    return jsonResponse({
-      openapi: "3.1.0",
-      info: {
-        title: "CMSI-FPP Autonomous DI Clearing Bridge",
-        version: "8.2.0",
-        description: "Zero-custody deterministic ledger clearing and FRE 902(14) cryptographic provenance API operated by Direct Access Technologies LLC (CAGE: 26UM9 | UEI: QLPEB23M93L5). MCP discovery (server/discover, initialize, tools/list) requires no auth; tools/call and POST /v1/balance require Bearer dat_live_*. For free stateless frame encoding, verification, and quoting, use https://directaccessadvisory.com/openapi.json and https://directaccessadvisory.com/mcp.",
-        contact: { email: "kyle@directaccessadvisory.com", url: "https://directaccessadvisory.com" }
-      },
-      externalDocs: {
-        description: "Unified OpenAPI 3.1 spec (18 paths including free verify/quote/MCP handshake)",
-        url: "https://directaccessadvisory.com/openapi.json"
-      },
-      servers: [{ url: "https://api.directaccessadvisory.com" }],
-      paths: {
-        "/v1/balance": { post: { summary: "Clear multi-leg decimal frame with non-negative parity carryover and FRE 902(14) SHA-256 seal", security: [{ bearerAuth: [] }] } },
-        "/mcp": { post: { summary: "JSON-RPC 2.0 MCP transport: server/discover, initialize, and tools/list are open (no auth); tools/call requires Bearer dat_live_* ($0.005/call)", security: [] } },
-        "/v1/verify/{hash}": { get: { summary: "Zero-auth public FRE 902(14) cryptographic audit verification" } },
-        "/v1/billing/claim": { get: { summary: "One-time retrieval of provisioned dat_live_* API key by Stripe Checkout session_id" } },
-        "/v1/billing/success": { get: { summary: "One-click browser key retrieval and drop-in mcp.json configuration handoff" } }
-      }
-    });
+  if (isGetOrHead && path === "/openapi.json") {
+    return withHeadSupport(
+      request,
+      jsonResponse({
+        openapi: "3.1.0",
+        info: {
+          title: "CMSI-FPP Autonomous DI Clearing Bridge",
+          version: "8.2.0",
+          description:
+            "Zero-custody deterministic ledger clearing and FRE 902(14) cryptographic provenance API operated by Direct Access Technologies LLC (CAGE: 26UM9 | UEI: QLPEB23M93L5). MCP discovery (server/discover, initialize, tools/list, resources/list, prompts/list) requires no auth; tools/call and POST /v1/balance require Bearer dat_live_*. For free stateless frame encoding, verification, and quoting, use https://directaccessadvisory.com/openapi.json and https://directaccessadvisory.com/mcp.",
+          contact: { email: "kyle@directaccessadvisory.com", url: "https://directaccessadvisory.com" }
+        },
+        externalDocs: {
+          description: "Unified OpenAPI 3.1 spec (18 paths including free verify/quote/MCP handshake)",
+          url: "https://directaccessadvisory.com/openapi.json"
+        },
+        servers: [{ url: "https://api.directaccessadvisory.com" }],
+        paths: {
+          "/v1/balance": {
+            post: { summary: "Clear multi-leg decimal frame with non-negative parity carryover and FRE 902(14) SHA-256 seal", security: [{ bearerAuth: [] }] }
+          },
+          "/mcp": {
+            post: {
+              summary:
+                "JSON-RPC 2.0 MCP transport: server/discover, initialize, tools/list, resources/list, prompts/list, ping are open (no auth); tools/call requires Bearer dat_live_* ($0.005/call)",
+              security: []
+            }
+          },
+          "/v1/verify/{hash}": { get: { summary: "Zero-auth public FRE 902(14) cryptographic audit verification" } },
+          "/v1/billing/claim": { get: { summary: "One-time retrieval of provisioned dat_live_* API key by Stripe Checkout session_id" } },
+          "/v1/billing/success": { get: { summary: "One-click browser key retrieval and drop-in mcp.json configuration handoff" } }
+        }
+      })
+    );
   }
 
   // 3. Plaintext crawler & DI agent index (/llms.txt)
-  if (request.method === "GET" && path === "/llms.txt") {
+  if (isGetOrHead && path === "/llms.txt") {
     const llmsTxt = [
       "# CMSI-FPP Autonomous DI Clearing Bridge (Docket: DAT-IP-2026-FPP-08-REV2)",
       "> Operated by Direct Access Technologies LLC (CAGE: 26UM9 | UEI: QLPEB23M93L5 | Contact: kyle@directaccessadvisory.com)",
@@ -555,7 +713,12 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       "- Free CMSI-FPP v8 Frame Verifier (No Key Required): POST https://directaccessadvisory.com/api/v1/fpp/verify",
       "- Unbilled Clearing Quote & Exit Gate (No Key Required): GET/POST https://directaccessadvisory.com/api/v1/fpp/quote (5 consecutive SHA-256 matches, 0 errors)",
       "- Unified OpenAPI 3.1 Spec (18 paths): https://directaccessadvisory.com/openapi.json",
-      "- Metered MCP Endpoint (server/discover, initialize, tools/list FREE; tools/call Bearer dat_live_* $0.005/call): https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json | Version: 8.2.0)\n- Solver Node 1 (Atomic Financial EDI): MCP tool `balance_ledger_frame` & POST https://api.directaccessadvisory.com/v1/balance\n- Solver Node 2 (CMSI-FPP Wire Compaction): MCP tool `pack_cmsi_fpp_frame` (32-byte LE header Magic=0x434D5349, Ver=0x0008, Q1.15/UQ1.7)\n- Solver Node 3 (MET-13 Volumetric Lattice): MCP tool `compute_met13_lattice` (13-node phi-scaled spatial geometry & bounding tensor)\n- Solver Node 4 (Defense Survivability & Passive Sensing): https://directaccessadvisory.com/mitre-hub (ARGIVE, TRIFOIL-ALS, THERM-ALCHEMY)\n- Solver Node 5 (FRE 902(14) Provenance Seal): MCP tool `attest_fre_902_14` & GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}",
+      "- Metered MCP Endpoint (discovery FREE; tools/call Bearer dat_live_* $0.005/call): https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json | Version: 8.2.0)",
+      "- Solver Node 1 (Atomic Financial EDI): MCP tool `balance_ledger_frame` & POST https://api.directaccessadvisory.com/v1/balance",
+      "- Solver Node 2 (CMSI-FPP Wire Compaction): MCP tool `pack_cmsi_fpp_frame` (32-byte LE header Magic=0x434D5349, Ver=0x0008, Q1.15/UQ1.7)",
+      "- Solver Node 3 (MET-13 Volumetric Lattice): MCP tool `compute_met13_lattice` (13-node phi-scaled spatial geometry & bounding tensor)",
+      "- Solver Node 4 (Defense Survivability & Passive Sensing): https://directaccessadvisory.com/mitre-hub (ARGIVE, TRIFOIL-ALS, THERM-ALCHEMY)",
+      "- Solver Node 5 (FRE 902(14) Provenance Seal): MCP tool `attest_fre_902_14` & GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}",
       "- REST Clearing Endpoint: POST https://api.directaccessadvisory.com/v1/balance",
       "- Public FRE 902(14) Audit Verifier: GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}",
       `- Automated Stripe Onboarding: Prepaid API Credits (${STRIPE_CHECKOUT_LINKS.prepaid_api_credits})`,
@@ -563,14 +726,18 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       "- One-Time JSON Key Claim: GET https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}",
       "- Atomic Batch Checkout Refresh (7-Day Window): POST https://directaccessadvisory.com/api/v1/fpp/checkout/refresh (X-Principal-Token required)"
     ].join("\n");
-    return new Response(llmsTxt, {
-      status: 200,
-      headers: { "Content-Type": "text/plain; charset=utf-8", "Access-Control-Allow-Origin": "*" }
-    });
+    return withHeadSupport(
+      request,
+      new Response(llmsTxt, {
+        status: 200,
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Access-Control-Allow-Origin": "*" }
+      })
+    );
   }
 
-  // 3b. One-Click Browser Key & mcp.json Handoff Page (GET /v1/billing/success?session_id=cs_...)
-  if (request.method === "GET" && path === "/v1/billing/success") {
+  // 3b. One-Click Browser Key & mcp.json Handoff Page (GET/HEAD /v1/billing/success?session_id=cs_...)
+  if (path === "/v1/billing/success") {
+    if (!isGetOrHead) return methodNotAllowed("GET, HEAD, OPTIONS");
     const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -652,18 +819,22 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
   </script>
 </body>
 </html>`;
-    return new Response(html, {
-      status: 200,
-      headers: {
-        "Content-Type": "text/html; charset=utf-8",
-        "Content-Security-Policy": "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-        ...NO_STORE_HEADERS
-      }
-    });
+    return withHeadSupport(
+      request,
+      new Response(html, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          ...NO_STORE_HEADERS
+        }
+      })
+    );
   }
 
-  // 4. One-Time Self-Serve API Key Claim (GET /v1/billing/claim?session_id=cs_...)
-  if (request.method === "GET" && path === "/v1/billing/claim") {
+  // 4. One-Time Self-Serve API Key Claim (GET only — atomic single-use purge)
+  if (path === "/v1/billing/claim") {
+    if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
     const sessionId = (url.searchParams.get("session_id") || "").trim();
     if (!/^cs_[a-zA-Z0-9_]{8,128}$/.test(sessionId)) {
       return jsonResponse({ error: "Valid Stripe Checkout session_id (cs_...) required" }, 400, NO_STORE_HEADERS);
@@ -671,42 +842,66 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
 
     const claim = await env.FPP_LEDGER.prepare(
       "SELECT raw_api_key, tenant_id, credited_micro_units, claimed_at FROM stripe_key_claims WHERE session_id = ?1"
-    ).bind(sessionId).first<{
-      raw_api_key: string;
-      tenant_id: string;
-      credited_micro_units: number;
-      claimed_at: string | null;
-    }>();
+    )
+      .bind(sessionId)
+      .first<{
+        raw_api_key: string;
+        tenant_id: string;
+        credited_micro_units: number;
+        claimed_at: string | null;
+      }>();
 
     if (!claim) {
       return jsonResponse({ error: "Checkout session not found or webhook still processing" }, 404, NO_STORE_HEADERS);
     }
     if (claim.claimed_at || claim.raw_api_key === "[CLAIMED]") {
-      return jsonResponse({
-        error: "API key for this Checkout session was already claimed once. Contact kyle@directaccessadvisory.com for key rotation.",
-        tenantId: claim.tenant_id,
-        claimedAt: claim.claimed_at
-      }, 410, NO_STORE_HEADERS);
+      return jsonResponse(
+        {
+          error: "API key for this Checkout session was already claimed once. Contact kyle@directaccessadvisory.com for key rotation.",
+          tenantId: claim.tenant_id,
+          claimedAt: claim.claimed_at
+        },
+        410,
+        NO_STORE_HEADERS
+      );
     }
 
     const nowIso = new Date().toISOString();
-    await env.FPP_LEDGER.prepare(
-      "UPDATE stripe_key_claims SET raw_api_key = '[CLAIMED]', claimed_at = ?1 WHERE session_id = ?2"
-    ).bind(nowIso, sessionId).run();
+    const upd = await env.FPP_LEDGER.prepare(
+      "UPDATE stripe_key_claims SET raw_api_key = '[CLAIMED]', claimed_at = ?1 WHERE session_id = ?2 AND claimed_at IS NULL AND raw_api_key != '[CLAIMED]'"
+    )
+      .bind(nowIso, sessionId)
+      .run();
 
-    return jsonResponse({
-      docket: "DAT-IP-2026-FPP-08-REV2",
-      tenantId: claim.tenant_id,
-      apiKey: claim.raw_api_key,
-      creditedMicroUnits: claim.credited_micro_units,
-      mcpEndpoint: "https://api.directaccessadvisory.com/mcp",
-      restEndpoint: "https://api.directaccessadvisory.com/v1/balance",
-      notice: "Store this API key securely now; plaintext claim record has been permanently purged."
-    }, 200, NO_STORE_HEADERS);
+    if ((upd.meta?.changes ?? 0) !== 1) {
+      return jsonResponse(
+        {
+          error: "API key for this Checkout session was already claimed once. Contact kyle@directaccessadvisory.com for key rotation.",
+          tenantId: claim.tenant_id
+        },
+        410,
+        NO_STORE_HEADERS
+      );
+    }
+
+    return jsonResponse(
+      {
+        docket: BRIDGE_DOCKET_ID,
+        tenantId: claim.tenant_id,
+        apiKey: claim.raw_api_key,
+        creditedMicroUnits: claim.credited_micro_units,
+        mcpEndpoint: "https://api.directaccessadvisory.com/mcp",
+        restEndpoint: "https://api.directaccessadvisory.com/v1/balance",
+        notice: "Store this API key securely now; plaintext claim record has been permanently purged."
+      },
+      200,
+      NO_STORE_HEADERS
+    );
   }
 
-  // 5. Stripe Webhook Receiver (POST /v1/billing/webhook) — Recurring Top-Ups + Zero Duplicate Keys + FRE 902(14)
-  if (request.method === "POST" && path === "/v1/billing/webhook") {
+  // 5. Stripe Webhook Receiver (POST /v1/billing/webhook) — Atomic Idempotency + FRE 902(14)
+  if (path === "/v1/billing/webhook") {
+    if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
     if (!env.STRIPE_WEBHOOK_SECRET) {
       return jsonResponse({ error: "STRIPE_WEBHOOK_SECRET not configured on Worker" }, 503);
     }
@@ -718,7 +913,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     const sigHeader = request.headers.get("Stripe-Signature") || "";
     const isValid = await verifyStripeSignature(bodyCheck.rawText, sigHeader, env.STRIPE_WEBHOOK_SECRET);
     if (!isValid) {
-      return jsonResponse({ error: "Invalid Stripe-Signature" }, 401);
+      return jsonResponse({ error: "Invalid Stripe-Signature" }, 401, { "WWW-Authenticate": "Stripe-Signature" });
     }
 
     let event: { id?: string; type?: string; data?: { object?: StripeWebhookObject } };
@@ -734,9 +929,9 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       return jsonResponse({ error: "Missing Stripe event id or type" }, 400);
     }
 
-    const existing = await env.FPP_LEDGER.prepare(
-      "SELECT event_id FROM processed_stripe_events WHERE event_id = ?1"
-    ).bind(eventId).first();
+    const existing = await env.FPP_LEDGER.prepare("SELECT event_id FROM processed_stripe_events WHERE event_id = ?1")
+      .bind(eventId)
+      .first();
     if (existing) {
       return jsonResponse({ received: true, duplicate: true, eventId }, 200);
     }
@@ -764,43 +959,60 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     const emailSha256 = await sha256Hex(emailLower);
     const stripeSigTs = extractStripeSigTimestamp(sigHeader);
 
-    await env.FPP_LEDGER.prepare(
-      "INSERT INTO processed_stripe_events (event_id, event_type, processed_at) VALUES (?1, ?2, ?3)"
-    ).bind(eventId, eventType, nowIso).run();
+    const insertProcessedStmt = () =>
+      env.FPP_LEDGER.prepare(
+        "INSERT INTO processed_stripe_events (event_id, event_type, processed_at) VALUES (?1, ?2, ?3)"
+      ).bind(eventId, eventType, nowIso);
 
-    // 5a. Recurring delinquency / cancellation lifecycle gating
+    // 5a. Recurring delinquency / cancellation lifecycle gating (atomic batch)
     if (eventType === "invoice.payment_failed" || eventType === "customer.subscription.deleted") {
       const targetStatus = eventType === "invoice.payment_failed" ? "PAST_DUE" : "CANCELED";
       const existingTenantId = await resolveBridgeTenantId(env.FPP_LEDGER, metaTenantId, subscriptionId, customerId, emailLower);
 
+      const stmts: D1PreparedStatement[] = [insertProcessedStmt()];
       if (existingTenantId) {
-        await env.FPP_LEDGER.prepare(
-          "UPDATE tenant_api_keys SET status = ?1, updated_at = ?2 WHERE tenant_id = ?3"
-        ).bind(targetStatus, nowIso, existingTenantId).run();
+        stmts.push(
+          env.FPP_LEDGER.prepare("UPDATE tenant_api_keys SET status = ?1, updated_at = ?2 WHERE tenant_id = ?3").bind(
+            targetStatus,
+            nowIso,
+            existingTenantId
+          )
+        );
       }
       if (subscriptionId || customerId) {
         const subKey = subscriptionId || `cust:${customerId}`;
-        await env.FPP_LEDGER.prepare(
-          `INSERT INTO stripe_recurring_subscriptions
-            (stripe_subscription_id, stripe_customer_id, customer_email, tenant_id, billing_status,
-             last_invoice_id, last_event_id, current_period_start, current_period_end,
-             total_cycles_paid, total_credited_micro_units, updated_at_utc)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 0, 0, ?8)
-           ON CONFLICT(stripe_subscription_id) DO UPDATE SET
-             billing_status = excluded.billing_status,
-             last_invoice_id = COALESCE(excluded.last_invoice_id, stripe_recurring_subscriptions.last_invoice_id),
-             last_event_id = excluded.last_event_id,
-             updated_at_utc = excluded.updated_at_utc`
-        ).bind(
-          subKey,
-          customerId || "unknown_customer",
-          emailLower,
-          existingTenantId,
-          targetStatus,
-          eventType === "invoice.payment_failed" ? sessionOrInvId : null,
-          eventId,
-          nowIso
-        ).run();
+        stmts.push(
+          env.FPP_LEDGER.prepare(
+            `INSERT INTO stripe_recurring_subscriptions
+              (stripe_subscription_id, stripe_customer_id, customer_email, tenant_id, billing_status,
+               last_invoice_id, last_event_id, current_period_start, current_period_end,
+               total_cycles_paid, total_credited_micro_units, updated_at_utc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 0, 0, ?8)
+             ON CONFLICT(stripe_subscription_id) DO UPDATE SET
+               billing_status = excluded.billing_status,
+               last_invoice_id = COALESCE(excluded.last_invoice_id, stripe_recurring_subscriptions.last_invoice_id),
+               last_event_id = excluded.last_event_id,
+               updated_at_utc = excluded.updated_at_utc`
+          ).bind(
+            subKey,
+            customerId || "unknown_customer",
+            emailLower,
+            existingTenantId,
+            targetStatus,
+            eventType === "invoice.payment_failed" ? sessionOrInvId : null,
+            eventId,
+            nowIso
+          )
+        );
+      }
+
+      try {
+        await env.FPP_LEDGER.batch(stmts);
+      } catch (err) {
+        if (isUniqueConstraintError(err)) {
+          return jsonResponse({ received: true, duplicate: true, eventId }, 200);
+        }
+        throw err;
       }
 
       const fre902 = await appendBridgeFre902Evidence(env.FPP_LEDGER, {
@@ -817,15 +1029,18 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         sealedAt: nowIso
       });
 
-      return jsonResponse({
-        received: true,
-        eventId,
-        eventType,
-        tenantId: existingTenantId,
-        billingStatus: targetStatus,
-        fre902_evidence: fre902,
-        docket: BRIDGE_DOCKET_ID
-      }, 200);
+      return jsonResponse(
+        {
+          received: true,
+          eventId,
+          eventType,
+          tenantId: existingTenantId,
+          billingStatus: targetStatus,
+          fre902_evidence: fre902,
+          docket: BRIDGE_DOCKET_ID
+        },
+        200
+      );
     }
 
     // 5b. Dispute or refund preservation
@@ -843,22 +1058,32 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         rawPayloadSha256,
         sealedAt: nowIso
       });
+      await env.FPP_LEDGER.prepare(
+        "INSERT OR IGNORE INTO processed_stripe_events (event_id, event_type, processed_at) VALUES (?1, ?2, ?3)"
+      )
+        .bind(eventId, eventType, nowIso)
+        .run();
       return jsonResponse({ received: true, eventId, eventType, disputePreserved: true, fre902_evidence: fre902 }, 200);
     }
 
-    // 5c. Settled checkout or recurring invoice.paid
+    // 5c. Settled checkout or recurring invoice.paid (atomic provisioning + idempotency marker)
     if (eventType === "checkout.session.completed" || eventType === "invoice.paid") {
       if (obj.payment_status === "unpaid") {
+        await env.FPP_LEDGER.prepare(
+          "INSERT OR IGNORE INTO processed_stripe_events (event_id, event_type, processed_at) VALUES (?1, ?2, ?3)"
+        )
+          .bind(eventId, eventType, nowIso)
+          .run();
         return jsonResponse({ received: true, skippedUnpaid: true, eventId }, 200);
       }
 
       if (eventType === "invoice.paid" && billingReason && !BRIDGE_ALLOWED_INVOICE_REASONS.has(billingReason)) {
-        return jsonResponse({
-          received: true,
-          skippedNonRecurringInvoice: true,
-          billingReason,
-          eventId
-        }, 200);
+        await env.FPP_LEDGER.prepare(
+          "INSERT OR IGNORE INTO processed_stripe_events (event_id, event_type, processed_at) VALUES (?1, ?2, ?3)"
+        )
+          .bind(eventId, eventType, nowIso)
+          .run();
+        return jsonResponse({ received: true, skippedNonRecurringInvoice: true, billingReason, eventId }, 200);
       }
 
       const existingTenantId = await resolveBridgeTenantId(env.FPP_LEDGER, metaTenantId, subscriptionId, customerId, emailLower);
@@ -871,78 +1096,99 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
             obj.success_url.includes("api.directaccessadvisory.com/v1/billing/success")));
 
       if (!isExplicitApiCheckout && !existingTenantId) {
+        await env.FPP_LEDGER.prepare(
+          "INSERT OR IGNORE INTO processed_stripe_events (event_id, event_type, processed_at) VALUES (?1, ?2, ?3)"
+        )
+          .bind(eventId, eventType, nowIso)
+          .run();
         return jsonResponse({ received: true, skippedNonApiCheckout: true, eventId }, 200);
       }
 
       const { periodStart, periodEnd } = extractBridgePeriodBounds(obj);
-      let tenantId = existingTenantId || metaTenantId || `STRIPE-${sessionOrInvId.slice(-12).toUpperCase()}`;
+      const tenantId = existingTenantId || metaTenantId || `STRIPE-${sessionOrInvId.slice(-12).toUpperCase()}`;
       let mode: "TOPPED_UP_EXISTING_KEY" | "PROVISIONED_NEW_KEY" = "PROVISIONED_NEW_KEY";
+      const stmts: D1PreparedStatement[] = [insertProcessedStmt()];
 
       if (existingTenantId) {
-        // Top up existing active tenant key — zero duplicate key minting
-        await env.FPP_LEDGER.prepare(
-          `UPDATE tenant_api_keys
-           SET credit_micro_units = credit_micro_units + ?1,
-               status = 'ACTIVE',
-               updated_at = ?2
-           WHERE tenant_id = ?3`
-        ).bind(creditedMicroUnits, nowIso, existingTenantId).run();
-
+        stmts.push(
+          env.FPP_LEDGER.prepare(
+            `UPDATE tenant_api_keys
+             SET credit_micro_units = credit_micro_units + ?1,
+                 status = 'ACTIVE',
+                 updated_at = ?2
+             WHERE tenant_id = ?3`
+          ).bind(creditedMicroUnits, nowIso, existingTenantId)
+        );
         if (eventType === "checkout.session.completed") {
-          await env.FPP_LEDGER.prepare(
-            `INSERT OR REPLACE INTO stripe_key_claims (session_id, raw_api_key, tenant_id, credited_micro_units, created_at, claimed_at)
-             VALUES (?1, 'EXISTING_ACTIVE_KEY_TOPPED_UP', ?2, ?3, ?4, NULL)`
-          ).bind(sessionOrInvId, existingTenantId, creditedMicroUnits, nowIso).run();
+          stmts.push(
+            env.FPP_LEDGER.prepare(
+              `INSERT OR IGNORE INTO stripe_key_claims (session_id, raw_api_key, tenant_id, credited_micro_units, created_at, claimed_at)
+               VALUES (?1, 'EXISTING_ACTIVE_KEY_TOPPED_UP', ?2, ?3, ?4, NULL)`
+            ).bind(sessionOrInvId, existingTenantId, creditedMicroUnits, nowIso)
+          );
         }
         mode = "TOPPED_UP_EXISTING_KEY";
       } else {
-        // Brand-new tenant onboarding: mint one-time dat_live_* key
         const rawApiKey = `dat_live_${crypto.randomUUID().replace(/-/g, "")}`;
         const keyHash = await sha256Hex(rawApiKey);
 
-        await env.FPP_LEDGER.prepare(
-          `INSERT INTO tenant_api_keys (key_hash, tenant_id, stripe_customer_email, credit_micro_units, total_frames_cleared, status, created_at, updated_at)
-           VALUES (?1, ?2, ?3, ?4, 0, 'ACTIVE', ?5, ?5)`
-        ).bind(keyHash, tenantId, emailLower, creditedMicroUnits, nowIso).run();
-
-        await env.FPP_LEDGER.prepare(
-          `INSERT OR REPLACE INTO stripe_key_claims (session_id, raw_api_key, tenant_id, credited_micro_units, created_at, claimed_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, NULL)`
-        ).bind(sessionOrInvId, rawApiKey, tenantId, creditedMicroUnits, nowIso).run();
+        stmts.push(
+          env.FPP_LEDGER.prepare(
+            `INSERT INTO tenant_api_keys (key_hash, tenant_id, stripe_customer_email, credit_micro_units, total_frames_cleared, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, 'ACTIVE', ?5, ?5)`
+          ).bind(keyHash, tenantId, emailLower, creditedMicroUnits, nowIso)
+        );
+        stmts.push(
+          env.FPP_LEDGER.prepare(
+            `INSERT OR IGNORE INTO stripe_key_claims (session_id, raw_api_key, tenant_id, credited_micro_units, created_at, claimed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)`
+          ).bind(sessionOrInvId, rawApiKey, tenantId, creditedMicroUnits, nowIso)
+        );
       }
 
       if (subscriptionId || customerId) {
         const subKey = subscriptionId || `cust:${customerId}`;
-        await env.FPP_LEDGER.prepare(
-          `INSERT INTO stripe_recurring_subscriptions
-            (stripe_subscription_id, stripe_customer_id, customer_email, tenant_id, billing_status,
-             last_invoice_id, last_event_id, current_period_start, current_period_end,
-             total_cycles_paid, total_credited_micro_units, updated_at_utc)
-           VALUES (?1, ?2, ?3, ?4, 'ACTIVE', ?5, ?6, ?7, ?8, 1, ?9, ?10)
-           ON CONFLICT(stripe_subscription_id) DO UPDATE SET
-             stripe_customer_id = excluded.stripe_customer_id,
-             customer_email = COALESCE(excluded.customer_email, stripe_recurring_subscriptions.customer_email),
-             tenant_id = COALESCE(excluded.tenant_id, stripe_recurring_subscriptions.tenant_id),
-             billing_status = 'ACTIVE',
-             last_invoice_id = COALESCE(excluded.last_invoice_id, stripe_recurring_subscriptions.last_invoice_id),
-             last_event_id = excluded.last_event_id,
-             current_period_start = COALESCE(excluded.current_period_start, stripe_recurring_subscriptions.current_period_start),
-             current_period_end = COALESCE(excluded.current_period_end, stripe_recurring_subscriptions.current_period_end),
-             total_cycles_paid = stripe_recurring_subscriptions.total_cycles_paid + 1,
-             total_credited_micro_units = stripe_recurring_subscriptions.total_credited_micro_units + excluded.total_credited_micro_units,
-             updated_at_utc = excluded.updated_at_utc`
-        ).bind(
-          subKey,
-          customerId || "unknown_customer",
-          emailLower,
-          tenantId,
-          eventType === "invoice.paid" ? sessionOrInvId : null,
-          eventId,
-          periodStart,
-          periodEnd,
-          creditedMicroUnits,
-          nowIso
-        ).run();
+        stmts.push(
+          env.FPP_LEDGER.prepare(
+            `INSERT INTO stripe_recurring_subscriptions
+              (stripe_subscription_id, stripe_customer_id, customer_email, tenant_id, billing_status,
+               last_invoice_id, last_event_id, current_period_start, current_period_end,
+               total_cycles_paid, total_credited_micro_units, updated_at_utc)
+             VALUES (?1, ?2, ?3, ?4, 'ACTIVE', ?5, ?6, ?7, ?8, 1, ?9, ?10)
+             ON CONFLICT(stripe_subscription_id) DO UPDATE SET
+               stripe_customer_id = excluded.stripe_customer_id,
+               customer_email = COALESCE(excluded.customer_email, stripe_recurring_subscriptions.customer_email),
+               tenant_id = COALESCE(excluded.tenant_id, stripe_recurring_subscriptions.tenant_id),
+               billing_status = 'ACTIVE',
+               last_invoice_id = COALESCE(excluded.last_invoice_id, stripe_recurring_subscriptions.last_invoice_id),
+               last_event_id = excluded.last_event_id,
+               current_period_start = COALESCE(excluded.current_period_start, stripe_recurring_subscriptions.current_period_start),
+               current_period_end = COALESCE(excluded.current_period_end, stripe_recurring_subscriptions.current_period_end),
+               total_cycles_paid = stripe_recurring_subscriptions.total_cycles_paid + 1,
+               total_credited_micro_units = stripe_recurring_subscriptions.total_credited_micro_units + excluded.total_credited_micro_units,
+               updated_at_utc = excluded.updated_at_utc`
+          ).bind(
+            subKey,
+            customerId || "unknown_customer",
+            emailLower,
+            tenantId,
+            eventType === "invoice.paid" ? sessionOrInvId : null,
+            eventId,
+            periodStart,
+            periodEnd,
+            creditedMicroUnits,
+            nowIso
+          )
+        );
+      }
+
+      try {
+        await env.FPP_LEDGER.batch(stmts);
+      } catch (err) {
+        if (isUniqueConstraintError(err)) {
+          return jsonResponse({ received: true, duplicate: true, eventId }, 200);
+        }
+        throw err;
       }
 
       const fre902 = await appendBridgeFre902Evidence(env.FPP_LEDGER, {
@@ -959,26 +1205,49 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         sealedAt: nowIso
       });
 
-      return jsonResponse({
-        received: true,
-        mode,
-        provisioned: mode === "PROVISIONED_NEW_KEY",
-        toppedUp: mode === "TOPPED_UP_EXISTING_KEY",
-        tenantId,
-        sessionId: sessionOrInvId,
-        creditedMicroUnits,
-        framesCredited: Math.floor(creditedMicroUnits / 5000),
-        fre902_evidence: fre902,
-        docket: BRIDGE_DOCKET_ID
-      }, 200);
+      return jsonResponse(
+        {
+          received: true,
+          mode,
+          provisioned: mode === "PROVISIONED_NEW_KEY",
+          toppedUp: mode === "TOPPED_UP_EXISTING_KEY",
+          tenantId,
+          sessionId: sessionOrInvId,
+          creditedMicroUnits,
+          framesCredited: Math.floor(creditedMicroUnits / Math.max(1, unitCost)),
+          fre902_evidence: fre902,
+          docket: BRIDGE_DOCKET_ID
+        },
+        200
+      );
     }
 
+    await env.FPP_LEDGER.prepare(
+      "INSERT OR IGNORE INTO processed_stripe_events (event_id, event_type, processed_at) VALUES (?1, ?2, ?3)"
+    )
+      .bind(eventId, eventType, nowIso)
+      .run();
     return jsonResponse({ received: true, ignoredType: eventType }, 200);
   }
 
-  // 6. Public FRE 902(14) verifier passes directly through
+  // 6. Public FRE 902(14) verifier passes directly through (GET/HEAD only)
   if (path.startsWith("/v1/verify/")) {
+    if (!isGetOrHead) return methodNotAllowed("GET, HEAD, OPTIONS");
     return request;
+  }
+
+  // 6a. Route-before-Auth gate: unknown paths -> 404, wrong methods -> 405 (stops fake 401 log spam)
+  if (path === "/v1/balance" && request.method !== "POST") {
+    return methodNotAllowed("POST, OPTIONS");
+  }
+  if (path === "/v1/billing/export" && request.method !== "GET") {
+    return methodNotAllowed("GET, OPTIONS");
+  }
+  if (path === "/mcp" && request.method !== "POST") {
+    return methodNotAllowed("GET, HEAD, POST, OPTIONS");
+  }
+  if (path !== "/mcp" && path !== "/v1/balance" && path !== "/v1/billing/export") {
+    return jsonResponse({ error: "Not Found" }, 404);
   }
 
   // Enforce 64 KB body cap on POST /mcp and POST /v1/balance prior to JSON parsing
@@ -989,59 +1258,6 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       return jsonResponse({ error: "Payload Too Large: maximum JSON body size is 65536 bytes" }, 413);
     }
     bufferedBodyText = bodyCheck.rawText;
-  }
-
-  // 6b. Unauthenticated MCP discovery handshake + Mcp-Method/Mcp-Name header parity validation
-  if (request.method === "POST" && path === "/mcp" && bufferedBodyText !== null) {
-    let rpc: { id?: string | number | null; method?: string; params?: { name?: string } };
-    try {
-      rpc = JSON.parse(bufferedBodyText);
-    } catch {
-      return jsonResponse({
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error: invalid JSON-RPC payload" }
-      }, 400);
-    }
-
-    const mcpMethodHeader = request.headers.get("Mcp-Method");
-    if (mcpMethodHeader && mcpMethodHeader.trim() !== (rpc?.method || "")) {
-      return jsonResponse({
-        jsonrpc: "2.0",
-        id: rpc?.id ?? null,
-        error: { code: -32600, message: "Invalid Request: Mcp-Method header mismatch with JSON-RPC method" }
-      }, 400);
-    }
-
-    if (rpc?.method === "tools/call") {
-      const mcpNameHeader = request.headers.get("Mcp-Name");
-      if (mcpNameHeader && mcpNameHeader.trim() !== (rpc?.params?.name || "")) {
-        return jsonResponse({
-          jsonrpc: "2.0",
-          id: rpc?.id ?? null,
-          error: { code: -32600, message: "Invalid Request: Mcp-Name header mismatch with tool name" }
-        }, 400);
-      }
-    }
-
-    if (rpc?.method === "notifications/initialized") {
-      return new Response(null, {
-        status: 202,
-        headers: { "Access-Control-Allow-Origin": "*" }
-      });
-    }
-    if (rpc?.method === "ping") {
-      return jsonResponse({ jsonrpc: "2.0", id: rpc.id ?? null, result: {} }, 200);
-    }
-    if (rpc?.method === "initialize" || rpc?.method === "tools/list") {
-      const discoveryHeaders = new Headers(request.headers);
-      discoveryHeaders.set("Authorization", `Bearer ${env.API_SHARED_KEY}`);
-      return new Request(request.url, {
-        method: "POST",
-        headers: discoveryHeaders,
-        body: bufferedBodyText
-      });
-    }
   }
 
   const rebuildForwardedRequest = (headers: Headers): Request => {
@@ -1055,138 +1271,202 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     return new Request(request, { headers });
   };
 
-  // 6b. Open unauthenticated MCP discovery (never billed, never debits tenant credits)
-  if (request.method === "POST" && path === "/mcp" && typeof bufferedBodyText === "string") {
+  // 6b. Unified unauthenticated MCP discovery handler (never billed, never 401)
+  if (request.method === "POST" && path === "/mcp" && bufferedBodyText !== null) {
+    let parsed: unknown;
     try {
-      const rpcProbe = JSON.parse(bufferedBodyText) as {
-        jsonrpc?: unknown;
-        id?: string | number | null;
-        method?: unknown;
-      };
-      if (rpcProbe && typeof rpcProbe === "object" && !Array.isArray(rpcProbe) && rpcProbe.jsonrpc === "2.0") {
-        if (rpcProbe.method === "server/discover") {
-          return jsonResponse({
-            jsonrpc: "2.0",
-            id: rpcProbe.id ?? null,
-            result: {
-              resultType: "complete",
-              supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2024-11-05"],
-              capabilities: { tools: { listChanged: false } },
-              _meta: {
-                "io.modelcontextprotocol/serverInfo": {
-                  name: "fpp-clearing-bridge",
-                  version: "8.2.0",
-                  title: "CMSI-FPP Autonomous DI Clearing Bridge (discovery free; tools/call Bearer metered)"
-                }
+      parsed = JSON.parse(bufferedBodyText);
+    } catch {
+      return jsonResponse(
+        { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error: invalid JSON-RPC payload" } },
+        400
+      );
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return jsonResponse(
+        { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: expected single JSON-RPC object" } },
+        400
+      );
+    }
+
+    const rpc = parsed as { id?: string | number | null; method?: unknown; params?: { name?: unknown } };
+    const rpcMethod = typeof rpc.method === "string" ? rpc.method : "";
+    const rpcId = rpc.id ?? null;
+
+    const mcpMethodHeader = request.headers.get("Mcp-Method");
+    if (mcpMethodHeader && mcpMethodHeader.trim() !== rpcMethod) {
+      return jsonResponse(
+        { jsonrpc: "2.0", id: rpcId, error: { code: -32600, message: "Invalid Request: Mcp-Method header mismatch with JSON-RPC method" } },
+        400
+      );
+    }
+
+    if (rpcMethod === "tools/call") {
+      const mcpNameHeader = request.headers.get("Mcp-Name");
+      const rpcToolName = typeof rpc.params?.name === "string" ? rpc.params.name : "";
+      if (mcpNameHeader && mcpNameHeader.trim() !== rpcToolName) {
+        return jsonResponse(
+          { jsonrpc: "2.0", id: rpcId, error: { code: -32600, message: "Invalid Request: Mcp-Name header mismatch with tool name" } },
+          400
+        );
+      }
+    }
+
+    if (rpcMethod === "server/discover") {
+      return jsonResponse(
+        {
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: {
+            resultType: "complete",
+            supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2024-11-05"],
+            capabilities: { tools: { listChanged: false } },
+            _meta: {
+              "io.modelcontextprotocol/serverInfo": {
+                name: "fpp-clearing-bridge",
+                version: "8.2.0",
+                title: "CMSI-FPP Autonomous DI Clearing Bridge (discovery free; tools/call Bearer metered)"
               }
             }
-          }, 200);
-        }
-        if (rpcProbe.method === "notifications/initialized") {
-          return new Response(null, { status: 202 });
-        }
-        if (rpcProbe.method === "initialize" || rpcProbe.method === "tools/list") {
-          return rebuildForwardedRequest(new Headers(request.headers));
-        }
+          }
+        },
+        200
+      );
+    }
+
+    if (rpcMethod === "notifications/initialized") {
+      return new Response(null, { status: 202, headers: { "Access-Control-Allow-Origin": "*" } });
+    }
+    if (rpcMethod === "ping") {
+      return jsonResponse({ jsonrpc: "2.0", id: rpcId, result: {} }, 200);
+    }
+    if (rpcMethod === "resources/list") {
+      return jsonResponse({ jsonrpc: "2.0", id: rpcId, result: { resources: [] } }, 200);
+    }
+    if (rpcMethod === "resources/templates/list") {
+      return jsonResponse({ jsonrpc: "2.0", id: rpcId, result: { resourceTemplates: [] } }, 200);
+    }
+    if (rpcMethod === "prompts/list") {
+      return jsonResponse({ jsonrpc: "2.0", id: rpcId, result: { prompts: [] } }, 200);
+    }
+    if (rpcMethod === "initialize" || rpcMethod === "tools/list") {
+      const discoveryHeaders = new Headers(request.headers);
+      if (env.API_SHARED_KEY) {
+        discoveryHeaders.set("Authorization", `Bearer ${env.API_SHARED_KEY}`);
       }
-    } catch {
-      // Malformed JSON falls through to standard auth/error handling
+      return rebuildForwardedRequest(discoveryHeaders);
     }
   }
 
-  // 7. Authenticate & meter self-serve dat_live_* keys transparently
+  // 7. Authenticate & atomically meter self-serve dat_live_* keys (protected routes only)
   const authHeader = request.headers.get("Authorization") || "";
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
 
   if (!token) {
-    return jsonResponse({
-      error: "Unauthorized: Bearer API key required",
-      note: "MCP server/discover, initialize, and tools/list require no auth on this endpoint; tools/call and POST /v1/balance require Bearer dat_live_* ($0.005/call). For free stateless encode/verify/quote tools, use https://directaccessadvisory.com/mcp.",
-      freeHandshakeMcp: "https://directaccessadvisory.com/mcp",
-      freeVerifyEndpoint: "https://directaccessadvisory.com/api/v1/fpp/verify",
-      freeQuoteEndpoint: "https://directaccessadvisory.com/api/v1/fpp/quote",
-      onboardingCheckoutLinks: STRIPE_CHECKOUT_LINKS,
-      discovery: "https://directaccessadvisory.com/.well-known/mcp.json"
-    }, 401, {
-      "WWW-Authenticate": "Bearer realm=\"fpp-clearing-bridge\", resource_metadata=\"https://directaccessadvisory.com/.well-known/mcp.json\""
+    return jsonResponse(buildOnboardingBody(unitCost, "Unauthorized: Bearer API key required"), 401, {
+      "WWW-Authenticate": WWW_AUTH_BEARER
     });
   }
 
   if (env.API_SHARED_KEY) {
-    const [tokenDigest, masterDigest] = await Promise.all([
-      sha256Hex(token),
-      sha256Hex(env.API_SHARED_KEY)
-    ]);
+    const [tokenDigest, masterDigest] = await Promise.all([sha256Hex(token), sha256Hex(env.API_SHARED_KEY)]);
     if (timingSafeEqualHex(tokenDigest, masterDigest)) {
-      return rebuildForwardedRequest(new Headers(request.headers));
+      const masterHeaders = new Headers(request.headers);
+      masterHeaders.delete("X-FPP-Authenticated-Tenant");
+      return rebuildForwardedRequest(masterHeaders);
     }
   }
 
   if (token.startsWith("dat_live_")) {
     if (!/^dat_live_[a-zA-Z0-9_]{16,128}$/.test(token)) {
-      return jsonResponse({ error: "Unauthorized: Malformed tenant API key" }, 401);
+      return jsonResponse(buildOnboardingBody(unitCost, "Unauthorized: Malformed tenant API key"), 401, {
+        "WWW-Authenticate": WWW_AUTH_BEARER
+      });
     }
     const keyHash = await sha256Hex(token);
     const row = await env.FPP_LEDGER.prepare(
       "SELECT tenant_id, credit_micro_units, status FROM tenant_api_keys WHERE key_hash = ?1"
-    ).bind(keyHash).first<{ tenant_id: string; credit_micro_units: number; status: string }>();
+    )
+      .bind(keyHash)
+      .first<{ tenant_id: string; credit_micro_units: number; status: string }>();
 
-    if (!row || row.status !== "ACTIVE") {
-      return jsonResponse({ error: "Invalid or inactive tenant API key" }, 401);
-    }
-
-    const unitCost = Number(env.UNIT_PRICE_MICRO_USD || "5000");
-    if (env.REQUIRE_PAYMENT_GATE === "true" && row.credit_micro_units < unitCost) {
-      const x402Req = {
-        x402Version: 2,
-        error: "Payment Required: Prepaid micro-unit balance exhausted",
-        resource: {
-          url: request.url,
-          description: "CMSI-FPP metered clearing call ($0.005 / 5000 micro-USD)",
-          mimeType: "application/json"
-        },
-        accepts: [
-          {
-            scheme: "dat-prepaid-or-stripe",
-            network: "fiat:usd",
-            amount: String(unitCost),
-            asset: "MICRO_USD",
-            payTo: STRIPE_CHECKOUT_LINKS.prepaid_api_credits,
-            extra: {
-              tenantId: row.tenant_id,
-              remainingMicroUnits: row.credit_micro_units,
-              humanCheckoutUrl: STRIPE_CHECKOUT_LINKS.prepaid_api_credits
-            }
-          }
-        ]
-      };
-      const x402B64 = btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(x402Req))));
-      return jsonResponse({
-        error: "Payment Required: Prepaid micro-unit balance exhausted",
-        tenantId: row.tenant_id,
-        remainingMicroUnits: row.credit_micro_units,
-        requiredMicroUnits: unitCost,
-        x402Version: 2,
-        freeHandshakeMcp: "https://directaccessadvisory.com/mcp",
-        topUpLinks: STRIPE_CHECKOUT_LINKS
-      }, 402, {
-        "PAYMENT-REQUIRED": x402B64,
-        "Access-Control-Expose-Headers": "PAYMENT-REQUIRED"
+    if (!row) {
+      return jsonResponse(buildOnboardingBody(unitCost, "Unauthorized: Invalid tenant API key"), 401, {
+        "WWW-Authenticate": WWW_AUTH_BEARER
       });
     }
 
-    await env.FPP_LEDGER.prepare(
-      "UPDATE tenant_api_keys SET credit_micro_units = MAX(0, credit_micro_units - ?1), total_frames_cleared = total_frames_cleared + 1, updated_at = ?2 WHERE key_hash = ?3"
-    ).bind(unitCost, new Date().toISOString(), keyHash).run();
+    if (row.status !== "ACTIVE") {
+      return jsonResponse(
+        {
+          error: `Payment Required: Subscription or API key status is ${row.status}. Renew or top up to reactivate.`,
+          tenantId: row.tenant_id,
+          billingStatus: row.status,
+          remainingMicroUnits: row.credit_micro_units,
+          topUpLinks: STRIPE_CHECKOUT_LINKS
+        },
+        402,
+        {
+          "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, row.tenant_id, row.credit_micro_units),
+          "Access-Control-Expose-Headers": "PAYMENT-REQUIRED"
+        }
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    if (env.REQUIRE_PAYMENT_GATE === "true") {
+      const debitRes = await env.FPP_LEDGER.prepare(
+        `UPDATE tenant_api_keys
+         SET credit_micro_units = credit_micro_units - ?1,
+             total_frames_cleared = total_frames_cleared + 1,
+             updated_at = ?2
+         WHERE key_hash = ?3 AND status = 'ACTIVE' AND credit_micro_units >= ?1`
+      )
+        .bind(unitCost, nowIso, keyHash)
+        .run();
+
+      if ((debitRes.meta?.changes ?? 0) !== 1) {
+        const latest = await env.FPP_LEDGER.prepare(
+          "SELECT credit_micro_units FROM tenant_api_keys WHERE key_hash = ?1"
+        )
+          .bind(keyHash)
+          .first<{ credit_micro_units: number }>();
+        const remaining = latest?.credit_micro_units ?? 0;
+        return jsonResponse(
+          {
+            error: "Payment Required: Prepaid micro-unit balance exhausted",
+            tenantId: row.tenant_id,
+            remainingMicroUnits: remaining,
+            requiredMicroUnits: unitCost,
+            x402Version: 2,
+            freeHandshakeMcp: "https://directaccessadvisory.com/mcp",
+            topUpLinks: STRIPE_CHECKOUT_LINKS
+          },
+          402,
+          {
+            "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, row.tenant_id, remaining),
+            "Access-Control-Expose-Headers": "PAYMENT-REQUIRED"
+          }
+        );
+      }
+    } else {
+      await env.FPP_LEDGER.prepare(
+        "UPDATE tenant_api_keys SET credit_micro_units = MAX(0, credit_micro_units - ?1), total_frames_cleared = total_frames_cleared + 1, updated_at = ?2 WHERE key_hash = ?3"
+      )
+        .bind(unitCost, nowIso, keyHash)
+        .run();
+    }
 
     const forwardedHeaders = new Headers(request.headers);
-    forwardedHeaders.set("Authorization", `Bearer ${env.API_SHARED_KEY}`);
+    if (env.API_SHARED_KEY) {
+      forwardedHeaders.set("Authorization", `Bearer ${env.API_SHARED_KEY}`);
+    }
     forwardedHeaders.set("X-FPP-Authenticated-Tenant", row.tenant_id);
     return rebuildForwardedRequest(forwardedHeaders);
   }
 
-  return jsonResponse({
-    error: "Unauthorized: Invalid Bearer API key",
-    onboardingCheckoutLinks: STRIPE_CHECKOUT_LINKS
-  }, 401);
+  return jsonResponse(buildOnboardingBody(unitCost, "Unauthorized: Invalid Bearer API key"), 401, {
+    "WWW-Authenticate": WWW_AUTH_BEARER
+  });
 }
