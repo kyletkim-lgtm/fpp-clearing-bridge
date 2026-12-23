@@ -763,8 +763,8 @@ async function handleProtectedRoutes(request: Request, env: Env): Promise<Respon
           activeIssuance: {
             series: "Series A",
             priceUsd: 49,
-            turnsIncluded: 1000,
-            effectiveRateUsdPerTurn: 0.049,
+            turnsIncluded: 9800,
+            effectiveRateUsdPerTurn: 0.005,
           },
           transferabilityRights: {
             model: "issuer_cleared_cost_recovery",
