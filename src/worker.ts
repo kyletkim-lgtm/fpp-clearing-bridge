@@ -796,6 +796,13 @@ async function handleProtectedRoutes(request: Request, env: Env): Promise<Respon
     hasValidBearer = timingSafeEqualHex(tokenDigest, masterDigest);
   }
 
+  const isProtectedPath =
+    url.pathname === "/v1/billing/export" ||
+    url.pathname === "/v1/balance" ||
+    url.pathname === "/mcp";
+  if (!isProtectedPath) {
+    return jsonResponse({ error: "Not Found" }, 404);
+  }
   if (!hasValidBearer) {
     if (env.REQUIRE_PAYMENT_GATE === "true" && !paymentProof) {
       const unitMicroUsd = env.UNIT_PRICE_MICRO_USD || "5000";
@@ -1254,7 +1261,7 @@ async function __datRecordMcpTelemetry(
       .join("");
 
     const botMatch = uaRaw.match(
-      /([A-Za-z0-9._-]+(?:bot|Bot|BOT|probe|Probe|index|Index|client|Client|curl|PowerShell|python)[A-Za-z0-9._/-]*)/
+      /([A-Za-z0-9._-]*(?:bot|Bot|BOT|probe|Probe|index|Index|client|Client|curl|PowerShell|python)[A-Za-z0-9._/-]*)/
     );
     const callerTag = (botMatch ? botMatch[1] : (uaRaw.slice(0, 28) || asOrg.slice(0, 28) || "anon"))
       .replace(/[^\x20-\x7E]/g, "")
