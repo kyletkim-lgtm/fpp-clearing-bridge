@@ -7,7 +7,7 @@ export interface BillingEnv {
 }
 
 const STRIPE_CHECKOUT_LINKS = {
-  prepaid_api_credits: "https://buy.stripe.com/bJe00idyy50I4Tb1FZeEo04"
+  prepaid_api_credits: "https://buy.stripe.com/4gM7sK8ee9gYgBT0BVeEo05"
 };
 
 const MAX_PAYLOAD_BYTES = 65536;
