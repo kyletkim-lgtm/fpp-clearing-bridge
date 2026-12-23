@@ -1185,10 +1185,156 @@ async function handleProtectedRoutes(request: Request, env: Env): Promise<Respon
 
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    const reqUrl = new URL(request.url);
+    const reqPath = reqUrl.pathname;
+    const isMcpPost = request.method === "POST" && reqPath === "/mcp";
+    const isDiscoveryGet =
+      request.method === "GET" &&
+      (reqPath === "/.well-known/mcp.json" ||
+        reqPath === "/llms.txt" ||
+        reqPath === "/openapi.json" ||
+        reqPath === "/robots.txt" ||
+        reqPath === "/");
+    const cLen = Number(request.headers.get("Content-Length") || 0);
+    const reqClone = isMcpPost && cLen <= 65536 ? request.clone() : null;
+
     const response = await handleInnerFetch(request, env);
-    const out = applySecurityHeaders(response); if (out.status === 401 && ctx && typeof ctx.waitUntil === "function") { ctx.waitUntil(__datRecord401Audit(request, env, out)); } return out;
+    const out = applySecurityHeaders(response);
+
+    if (ctx && typeof ctx.waitUntil === "function") {
+      if (out.status === 401) {
+        reqClone?.body?.cancel().catch(() => {});
+        ctx.waitUntil(__datRecord401Audit(request, env, out));
+      } else if ((isMcpPost || isDiscoveryGet) && (out.status < 400 || out.status === 429)) {
+        ctx.waitUntil(__datRecordMcpTelemetry(reqClone, request, env, out.status, isMcpPost));
+      } else {
+        reqClone?.body?.cancel().catch(() => {});
+      }
+    } else {
+      reqClone?.body?.cancel().catch(() => {});
+    }
+    return out;
   },
 };
+
+async function __datRecordMcpTelemetry(
+  reqClone: Request | null,
+  req: Request,
+  env: Env,
+  status: number,
+  isMcpPost: boolean
+): Promise<void> {
+  try {
+    const db = (env as unknown as { FPP_LEDGER?: D1Database }).FPP_LEDGER;
+    if (!db) {
+      reqClone?.body?.cancel().catch(() => {});
+      return;
+    }
+
+    const u = new URL(req.url);
+    const host = u.hostname.toLowerCase();
+    const cf = ((req as unknown as { cf?: Record<string, unknown> }).cf) || {};
+    const uaRaw = String(req.headers.get("User-Agent") || "").replace(/[\r\n\t]+/g, " ").trim();
+    const asOrg = String(cf.asOrganization || "UNKNOWN").trim().slice(0, 120);
+    const country = String(cf.country || "XX").slice(0, 8);
+    const asn = Number(cf.asn || 0);
+    const ip = String(req.headers.get("CF-Connecting-IP") || "anon");
+    const nowMs = Date.now();
+    const hitIso = new Date(nowMs).toISOString();
+    const hitEpoch = Math.floor(nowMs / 1000);
+    const dayKey = hitIso.slice(0, 10);
+
+    const digestBuf = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(`${ip}|${uaRaw.slice(0, 80)}|${dayKey}`)
+    );
+    const sessionKey = Array.from(new Uint8Array(digestBuf))
+      .slice(0, 10)
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+
+    const botMatch = uaRaw.match(
+      /([A-Za-z0-9._-]+(?:bot|Bot|BOT|probe|Probe|index|Index|client|Client|curl|PowerShell|python)[A-Za-z0-9._/-]*)/
+    );
+    const callerTag = (botMatch ? botMatch[1] : (uaRaw.slice(0, 28) || asOrg.slice(0, 28) || "anon"))
+      .replace(/[^\x20-\x7E]/g, "")
+      .trim()
+      .slice(0, 40);
+
+    const refHdr = String(req.headers.get("Referer") || "").replace(/[\r\n\t]+/g, " ").trim();
+    const referrerSource = (refHdr || (isMcpPost ? `MCP / ${callerTag}` : `Discovery / ${callerTag}`)).slice(0, 120);
+
+    const sessionCohort = /(?:PowerShell|curl|python-requests|Postman)/i.test(uaRaw)
+      ? "SCRIPT_PROBE"
+      : /(?:bot|probe|index|agent|crawler|spider)/i.test(uaRaw)
+        ? "DI_MCP_EVALUATOR"
+        : isMcpPost
+          ? "DI_MCP_CLIENT"
+          : "DI_DISCOVERY";
+
+    let logPath = u.pathname.slice(0, 120);
+    let gateLabel = "MCP Discovery Surface";
+
+    if (isMcpPost && reqClone) {
+      let rpcMethod = "unknown";
+      let toolName = "";
+      let isSmokeArg = false;
+      try {
+        const rawText = (await reqClone.text()).slice(0, 8192);
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          if (typeof parsed.method === "string") {
+            rpcMethod = parsed.method.replace(/[^A-Za-z0-9_/:.-]/g, "").slice(0, 48);
+          }
+          if (parsed.params && typeof parsed.params.name === "string") {
+            toolName = parsed.params.name.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 48);
+          }
+          if (parsed.params?.arguments?.smokeTest === true) isSmokeArg = true;
+        } else if (Array.isArray(parsed)) {
+          rpcMethod = "batch";
+        }
+      } catch {}
+
+      if (
+        rpcMethod === "tools/call" &&
+        (toolName === "fpp_smoke_test" || (toolName === "balance_ledger_frame" && isSmokeArg))
+      ) {
+        logPath = `/mcp#smoke:${toolName}`;
+        gateLabel = status === 429 ? "MCP Smoke 429" : "MCP Smoke Test";
+      } else if (rpcMethod === "tools/call" && toolName) {
+        logPath = `/mcp#call:${toolName}`;
+        gateLabel = "MCP Tool Call";
+      } else {
+        logPath = `/mcp#${rpcMethod}`;
+        gateLabel = rpcMethod === "initialize" || rpcMethod === "tools/list" ? "MCP Discovery" : "MCP RPC";
+      }
+    }
+
+    const phaseGate = `${gateLabel} | ${callerTag}`.slice(0, 96);
+
+    const prev = await db
+      .prepare("SELECT last_seen_epoch FROM edge_source_dwell WHERE session_key = ?1")
+      .bind(sessionKey)
+      .first<{ last_seen_epoch: number }>();
+    const deltaSec = prev && typeof prev.last_seen_epoch === "number"
+      ? Math.max(0, hitEpoch - prev.last_seen_epoch)
+      : 0;
+
+    const upsertDwell = db
+      .prepare(
+        "INSERT INTO edge_source_dwell (session_key,entry_host,entry_path,last_path,phase_gate,referrer_source,as_org,country,first_seen_epoch,last_seen_epoch,dwell_seconds,hit_count,last_status,updated_at_utc,asn,session_cohort) VALUES (?1,?2,?3,?3,?4,?5,?6,?7,?8,?8,0,1,?9,?10,?11,?12) ON CONFLICT(session_key) DO UPDATE SET last_path=excluded.last_path, phase_gate=excluded.phase_gate, last_seen_epoch=excluded.last_seen_epoch, dwell_seconds=MAX(0, excluded.last_seen_epoch - edge_source_dwell.first_seen_epoch), hit_count=edge_source_dwell.hit_count + 1, last_status=excluded.last_status, updated_at_utc=excluded.updated_at_utc, session_cohort=excluded.session_cohort"
+      )
+      .bind(sessionKey, host, logPath, phaseGate, referrerSource, asOrg, country, hitEpoch, status, hitIso, asn, sessionCohort);
+
+    const insertHit = db
+      .prepare(
+        "INSERT INTO edge_source_hits (session_key,host,path,phase_gate,http_status,delta_sec,hit_epoch,hit_at_utc) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"
+      )
+      .bind(sessionKey, host, logPath, phaseGate, status, deltaSec, hitEpoch, hitIso);
+
+    await db.batch([upsertDwell, insertHit]);
+  } catch {}
+}
 
 async function __datRecord401Audit(req: Request, env: Env, res: Response): Promise<void> {
   try {
