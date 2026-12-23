@@ -1425,7 +1425,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           id: rpcId,
           result: {
             resultType: "complete",
-            supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2024-11-05"],
+            supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05"],
             capabilities: { tools: { listChanged: false } },
             _meta: {
               "io.modelcontextprotocol/serverInfo": {
