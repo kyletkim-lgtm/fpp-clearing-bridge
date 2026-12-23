@@ -1455,6 +1455,16 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     if (rpcMethod === "prompts/list") {
       return jsonResponse({ jsonrpc: "2.0", id: rpcId, result: { prompts: [] } }, 200);
     }
+    const smokeArgs = (rpc as { params?: { arguments?: Record<string, unknown> } }).params?.arguments;
+    const isSmokePassThrough =
+      rpcMethod === "tools/call" &&
+      ((typeof rpc.params?.name === "string" && rpc.params.name === "fpp_smoke_test") ||
+        (rpc.params?.name === "balance_ledger_frame" && smokeArgs?.smokeTest === true));
+    if (isSmokePassThrough) {
+      const smokeHeaders = sanitizeInternalHeaders(new Headers(request.headers));
+      smokeHeaders.delete("Authorization");
+      return rebuildForwardedRequest(smokeHeaders);
+    }
     if (rpcMethod === "initialize" || rpcMethod === "tools/list") {
       const discoveryHeaders = sanitizeInternalHeaders(new Headers(request.headers));
       if (env.API_SHARED_KEY) {

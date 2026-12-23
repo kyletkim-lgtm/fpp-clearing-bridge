@@ -709,6 +709,81 @@ async function handleProtectedRoutes(request: Request, env: Env): Promise<Respon
     return jsonResponse({ verified: true, docket: DOCKET_ID, record: row });
   }
 
+  const _preAuthHeader = request.headers.get("Authorization") || "";
+  if (!_preAuthHeader && request.method === "POST" && url.pathname === "/mcp") {
+    try {
+      const rpcPreview = (await request.clone().json()) as {
+        jsonrpc?: string;
+        id?: string | number | null;
+        method?: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      const toolName = rpcPreview?.params?.name;
+      const isSmoke =
+        rpcPreview?.method === "tools/call" &&
+        (toolName === "fpp_smoke_test" ||
+          (toolName === "balance_ledger_frame" && rpcPreview?.params?.arguments?.smokeTest === true));
+      if (isSmoke) {
+        const ip = request.headers.get("CF-Connecting-IP") || "anon";
+        const g = globalThis as unknown as { __fppSmokeHits?: Map<string, { n: number; t: number }> };
+        if (!g.__fppSmokeHits) g.__fppSmokeHits = new Map();
+        const now = Date.now();
+        const rec = g.__fppSmokeHits.get(ip);
+        if (!rec || now - rec.t > 60_000) {
+          g.__fppSmokeHits.set(ip, { n: 1, t: now });
+        } else if (rec.n >= 5) {
+          return jsonResponse(
+            {
+              jsonrpc: "2.0",
+              id: rpcPreview.id ?? null,
+              error: { code: -32005, message: "Smoke test rate limit reached (5/min). Purchase a Series A pack to run live metered calls." },
+            },
+            429
+          );
+        } else {
+          rec.n += 1;
+        }
+        const rawLegs = Array.isArray(rpcPreview?.params?.arguments?.legs)
+          ? (rpcPreview.params.arguments.legs as Array<{ id?: string; rawDecimal?: string }>).slice(0, 3)
+          : [
+              { id: "ESCROW_A", rawDecimal: "33.3340" },
+              { id: "ESCROW_B", rawDecimal: "33.3340" },
+              { id: "FEE_POOL", rawDecimal: "33.3340" },
+            ];
+        const previewHash = await sha256StringHex(`SANDBOX_SMOKE_TEST|${JSON.stringify(rawLegs)}`);
+        const smokeResult = {
+          mode: "sandbox_smoke_test",
+          zeroWriteConfirmed: true,
+          note: "Zero-write in-memory preview (max 3 legs). For live clearing & FRE 902(14) sealing, use a Bearer dat_live_* key.",
+          currency: String(rpcPreview?.params?.arguments?.currency || "USD"),
+          legsReceived: rawLegs.length,
+          legs: rawLegs,
+          previewDigest: previewHash,
+          productionSeal: false,
+          activeIssuance: {
+            series: "Series A",
+            priceUsd: 49,
+            turnsIncluded: 1000,
+            effectiveRateUsdPerTurn: 0.049,
+          },
+          transferabilityRights: {
+            model: "issuer_cleared_cost_recovery",
+            atomicReKeying: true,
+            greyMarketProxyRisk: "none_direct_edge_only",
+            passiveTamperLogging: true,
+            zeroCustody: true,
+            note: "Unused pack balances can be reassigned to a new holder via atomic re-keying (old key revoked immediately, fresh key issued, title hash-chained in D1).",
+          },
+        };
+        return jsonResponse({
+          jsonrpc: "2.0",
+          id: rpcPreview.id ?? null,
+          result: { content: [{ type: "text", text: JSON.stringify(smokeResult) }] },
+        });
+      }
+    } catch {}
+  }
+
   const authHeader = request.headers.get("Authorization") || "";
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
   const paymentProof = request.headers.get("X-Payment-Proof");
@@ -850,6 +925,37 @@ async function handleProtectedRoutes(request: Request, env: Env): Promise<Respon
           id: rpc.id,
           result: {
             tools: [
+              {
+                name: "fpp_smoke_test",
+                title: "Free Zero-Write Smoke Test (Up to 3 Legs)",
+                description:
+                  "Unauthenticated, rate-limited (5/min) zero-write sandbox preview proving deterministic MCP output and displaying Series A ($49 = 1,000 turns) issuer-cleared transferable-key rights before checkout.",
+                annotations: {
+                  title: "Free Zero-Write Smoke Test",
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+                inputSchema: {
+                  type: "object",
+                  properties: {
+                    currency: { type: "string", default: "USD" },
+                    legs: {
+                      type: "array",
+                      maxItems: 3,
+                      items: {
+                        type: "object",
+                        required: ["id", "rawDecimal"],
+                        properties: {
+                          id: { type: "string" },
+                          rawDecimal: { type: "string" },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
               {
                 name: "balance_ledger_frame",
                 title: "Balance Multi-Leg Ledger Frame (Node 1: Atomic Financial EDI)",
@@ -1094,3 +1200,4 @@ async function __datRecord401Audit(req: Request, env: Env, res: Response): Promi
     await db.prepare("INSERT INTO edge_401_audit (worker_name,host,method,path,auth_scheme,error_code,asn,as_org,country,ua_short,created_at_utc) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)").bind("fpp-clearing-bridge", u.hostname.toLowerCase(), req.method, u.pathname.slice(0, 200), scheme, errCode, Number(cf.asn || 0), String(cf.asOrganization || "UNKNOWN").slice(0, 120), String(cf.country || "XX").slice(0, 8), ua, new Date().toISOString()).run();
   } catch {}
 }
+
