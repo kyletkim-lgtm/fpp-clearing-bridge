@@ -1431,7 +1431,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
               "io.modelcontextprotocol/serverInfo": {
                 name: "fpp-clearing-bridge",
                 version: "8.2.0",
-                title: "CMSI-FPP Autonomous DI Clearing Bridge (discovery free; tools/call Bearer metered)"
+                title: "CMSI-FPP Autonomous DI Clearing Bridge (discovery & fpp_smoke_test free, 5/min zero-write; live tools/call Bearer metered)"
               }
             }
           }
