@@ -7,7 +7,8 @@ export interface BillingEnv {
 }
 
 const STRIPE_CHECKOUT_LINKS = {
-  prepaid_api_credits: "https://buy.stripe.com/4gM7sK8ee9gYgBT0BVeEo05"
+  prepaid_api_credits: "https://buy.stripe.com/6oU00i666dxe0CV5WfeEo0a",
+  series_a_transferable_49: "https://buy.stripe.com/28E28qgKK9gY5XfbgzeEo0b"
 };
 
 const MAX_PAYLOAD_BYTES = 65536;
@@ -22,9 +23,10 @@ const BRIDGE_DOCKET_ID = "DAT-IP-2026-FPP-08-REV2";
 const BRIDGE_VAULT_GENESIS_SHA256 = "a7f3c9e2b1d40856a9e34c7180fd12a95c8e41207b63f5d90182ce45ab78e019";
 const BRIDGE_MICRO_UNITS_PER_CENT = 10000;
 const BRIDGE_ALLOWED_INVOICE_REASONS = new Set(["subscription_cycle", "subscription_update", "manual"]);
+const API_PAYMENT_LINK_IDS = new Set<string>(["plink_1Uq5ZxBF9xFX5Cl6YH4Dp5Ds", "plink_1Uq5acBF9xFX5Cl6uTbCIXcu"]);
+const NON_API_PAYMENT_LINK_IDS = new Set<string>();
 
-const WWW_AUTH_BEARER =
-  'Bearer realm="fpp-clearing-bridge", resource_metadata="https://api.directaccessadvisory.com/.well-known/oauth-protected-resource"';
+const WWW_AUTH_BEARER = 'Bearer realm="fpp-clearing-bridge"';
 
 function withHeadSupport(request: Request, response: Response): Response {
   if (request.method !== "HEAD") return response;
@@ -294,10 +296,16 @@ function isUniqueConstraintError(err: unknown): boolean {
   return /UNIQUE constraint failed/i.test(msg);
 }
 
-function buildX402Payload(url: string, unitCost: number, tenantId: string, remainingMicroUnits: number): string {
+function buildX402Payload(
+  url: string,
+  unitCost: number,
+  tenantId: string | null,
+  remainingMicroUnits: number,
+  errorMsg = "Payment Required: Prepaid micro-unit balance exhausted"
+): string {
   const x402Req = {
     x402Version: 2,
-    error: "Payment Required: Prepaid micro-unit balance exhausted",
+    error: errorMsg,
     resource: {
       url,
       description: `CMSI-FPP metered clearing call ($${(unitCost / 1_000_000).toFixed(3)} / ${unitCost} micro-USD)`,
@@ -324,7 +332,9 @@ function buildX402Payload(url: string, unitCost: number, tenantId: string, remai
 function buildOnboardingBody(unitCost: number, errorMsg: string) {
   return {
     error: errorMsg,
-    note: "MCP server/discover, initialize, notifications/initialized, ping, tools/list, resources/list, and prompts/list require no auth on this endpoint; tools/call and POST /v1/balance require Bearer dat_live_* ($0.005/call). For free stateless encode/verify/quote tools, use https://directaccessadvisory.com/mcp.",
+    note: "MCP server/discover, initialize, notifications/*, ping, tools/list, resources/list, prompts/list, and fpp_smoke_test require no auth on this endpoint; metered tools/call and POST /v1/balance require Bearer dat_live_* ($0.005/call). For free stateless encode/verify/quote tools, use https://directaccessadvisory.com/mcp.",
+    x402Version: 2,
+    freeSmokeTestTool: "fpp_smoke_test",
     unitPriceMicroUsd: unitCost,
     unitPriceUsd: unitCost / 1_000_000,
     framesPer25Usd: Math.floor(25_000_000 / Math.max(1, unitCost)),
@@ -1252,9 +1262,39 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         return jsonResponse({ received: true, skippedNonRecurringInvoice: true, billingReason, eventId }, 200);
       }
 
+      const rawPaymentLink = (obj as { payment_link?: unknown }).payment_link;
+      const paymentLinkId =
+        typeof rawPaymentLink === "string"
+          ? rawPaymentLink.trim()
+          : rawPaymentLink && typeof (rawPaymentLink as { id?: unknown }).id === "string"
+            ? String((rawPaymentLink as { id?: string }).id).trim()
+            : "";
+      const metaSku = String(
+        (obj.metadata as Record<string, unknown> | undefined)?.product_sku ??
+          (obj.subscription_details?.metadata as Record<string, unknown> | undefined)?.product_sku ??
+          ""
+      )
+        .trim()
+        .toUpperCase();
+      const isNonApiSku = metaSku.startsWith("DAT-DSP-") || metaSku.startsWith("DAT-QBO-");
+      const isBlockedPaymentLink = paymentLinkId !== "" && NON_API_PAYMENT_LINK_IDS.has(paymentLinkId);
+      const isAllowedPaymentLink = paymentLinkId !== "" && API_PAYMENT_LINK_IDS.has(paymentLinkId);
+
+      if (isNonApiSku || isBlockedPaymentLink) {
+        await env.FPP_LEDGER.prepare(
+          "INSERT OR IGNORE INTO processed_stripe_events (event_id, event_type, processed_at) VALUES (?1, ?2, ?3)"
+        )
+          .bind(eventId, eventType, nowIso)
+          .run();
+        return jsonResponse({ received: true, skippedNonApiSku: true, metaSku: metaSku || null, eventId }, 200);
+      }
+
       const existingTenantId = await resolveBridgeTenantId(env.FPP_LEDGER, metaTenantId, subscriptionId, customerId, emailLower);
 
       const isExplicitApiCheckout =
+        isAllowedPaymentLink ||
+        metaSku === "DAT-FPP-API-25" ||
+        metaSku === "DAT-FPP-SERA-49" ||
         obj.metadata?.service === "fpp-clearing-bridge" ||
         obj.subscription_details?.metadata?.service === "fpp-clearing-bridge" ||
         (typeof obj.success_url === "string" &&
@@ -1437,6 +1477,11 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     return new Request(request, { headers });
   };
 
+  let isMcpRpcContext = false;
+  let mcpRpcId: string | number | null = null;
+  let mcpRpcMethod = "";
+  let mcpRpcToolName = "";
+
   // 6b. Unified unauthenticated MCP discovery handler (never billed, never 401)
   if (request.method === "POST" && path === "/mcp" && bufferedBodyText !== null) {
     let parsed: unknown;
@@ -1459,6 +1504,10 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     const rpc = parsed as { id?: string | number | null; method?: unknown; params?: { name?: unknown } };
     const rpcMethod = typeof rpc.method === "string" ? rpc.method : "";
     const rpcId = rpc.id ?? null;
+    isMcpRpcContext = true;
+    mcpRpcId = rpcId;
+    mcpRpcMethod = rpcMethod;
+    mcpRpcToolName = typeof rpc.params?.name === "string" ? rpc.params.name : "";
 
     const mcpMethodHeader = request.headers.get("Mcp-Method");
     if (mcpMethodHeader && mcpMethodHeader.trim() !== rpcMethod) {
@@ -1533,16 +1582,56 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       }
       return rebuildForwardedRequest(discoveryHeaders);
     }
+    if (rpcMethod.startsWith("notifications/")) {
+      return new Response(null, { status: 202, headers: { "Access-Control-Allow-Origin": "*" } });
+    }
+    if (!rpcMethod) {
+      return jsonResponse(
+        { jsonrpc: "2.0", id: rpcId, error: { code: -32600, message: "Invalid Request: missing JSON-RPC method", data: buildOnboardingBody(unitCost, "Missing JSON-RPC method") } },
+        400
+      );
+    }
+    if (rpcMethod !== "tools/call") {
+      return jsonResponse(
+        {
+          jsonrpc: "2.0",
+          id: rpcId,
+          error: {
+            code: -32601,
+            message: `Method not found: ${rpcMethod.slice(0, 64)}`,
+            data: {
+              freeMethods: ["server/discover", "initialize", "notifications/*", "ping", "tools/list", "resources/list", "resources/templates/list", "prompts/list"],
+              freeSmokeTestTool: "fpp_smoke_test",
+              meteredMethods: ["tools/call"],
+              onboardingCheckoutLinks: STRIPE_CHECKOUT_LINKS
+            }
+          }
+        },
+        200
+      );
+    }
   }
 
   // 7. Authenticate & atomically meter self-serve dat_live_* keys (protected routes only)
   const authHeader = request.headers.get("Authorization") || "";
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
 
+  const unauthorizedResponse = (msg: string) =>
+    isMcpRpcContext
+      ? jsonResponse({ jsonrpc: "2.0", id: mcpRpcId, error: { code: -32001, message: msg, data: buildOnboardingBody(unitCost, msg) } }, 401, { "WWW-Authenticate": WWW_AUTH_BEARER })
+      : jsonResponse(buildOnboardingBody(unitCost, msg), 401, { "WWW-Authenticate": WWW_AUTH_BEARER });
+
   if (!token) {
-    return jsonResponse(buildOnboardingBody(unitCost, "Unauthorized: Bearer API key required"), 401, {
-      "WWW-Authenticate": WWW_AUTH_BEARER
-    });
+    if (isMcpRpcContext && mcpRpcMethod === "tools/call") {
+      const toolLabel = mcpRpcToolName ? ` (${mcpRpcToolName.slice(0, 64)})` : "";
+      const payMsg = `Payment Required: Metered tools/call${toolLabel} requires Bearer dat_live_* API key ($${(unitCost / 1_000_000).toFixed(3)}/call). Run fpp_smoke_test free with no key or purchase prepaid credits via onboardingCheckoutLinks.`;
+      return jsonResponse(
+        { jsonrpc: "2.0", id: mcpRpcId, error: { code: -32002, message: payMsg, data: buildOnboardingBody(unitCost, payMsg) } },
+        402,
+        { "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, null, 0, payMsg), "Access-Control-Expose-Headers": "PAYMENT-REQUIRED" }
+      );
+    }
+    return unauthorizedResponse("Unauthorized: Bearer API key required");
   }
 
   if (env.API_SHARED_KEY) {
@@ -1555,9 +1644,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
 
   if (token.startsWith("dat_live_")) {
     if (!/^dat_live_[a-zA-Z0-9_]{16,128}$/.test(token)) {
-      return jsonResponse(buildOnboardingBody(unitCost, "Unauthorized: Malformed tenant API key"), 401, {
-        "WWW-Authenticate": WWW_AUTH_BEARER
-      });
+      return unauthorizedResponse("Unauthorized: Malformed tenant API key");
     }
     const keyHash = await sha256Hex(token);
     const row = await env.FPP_LEDGER.prepare(
@@ -1567,9 +1654,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       .first<{ tenant_id: string; credit_micro_units: number; status: string }>();
 
     if (!row) {
-      return jsonResponse(buildOnboardingBody(unitCost, "Unauthorized: Invalid tenant API key"), 401, {
-        "WWW-Authenticate": WWW_AUTH_BEARER
-      });
+      return unauthorizedResponse("Unauthorized: Invalid tenant API key");
     }
 
     if (row.status !== "ACTIVE") {
@@ -1643,7 +1728,5 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     return rebuildForwardedRequest(forwardedHeaders);
   }
 
-  return jsonResponse(buildOnboardingBody(unitCost, "Unauthorized: Invalid Bearer API key"), 401, {
-    "WWW-Authenticate": WWW_AUTH_BEARER
-  });
+  return unauthorizedResponse("Unauthorized: Invalid Bearer API key");
 }

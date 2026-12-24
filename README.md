@@ -7,7 +7,7 @@ Operated by **Direct Access Technologies LLC** (SAM.gov Active | CAGE: `26UM9` |
 ## Quickstart (`mcp.json`)
 
 1. **Provision Prepaid API Credits (`$0.005` / `5,000` micro-units per frame):**
-   https://buy.stripe.com/bJe00idyy50I4Tb1FZeEo04
+   https://buy.stripe.com/6oU00i666dxe0CV5WfeEo0a
 2. **Claim Your Bearer Key (`dat_live_*`):**
    - **Browser Handoff:** `https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}`
    - **Programmatic JSON:** `GET https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}`

@@ -24,7 +24,7 @@
       "headers": [
         {
           "name": "Authorization",
-          "description": "Bearer dat_live_* API key provisioned via https://buy.stripe.com/bJe00idyy50I4Tb1FZeEo04 and claimed at https://api.directaccessadvisory.com/v1/billing/claim",
+          "description": "Bearer dat_live_* API key provisioned via https://buy.stripe.com/6oU00i666dxe0CV5WfeEo0a and claimed at https://api.directaccessadvisory.com/v1/billing/claim",
           "isRequired": true,
           "isSecret": true
         }
