@@ -4,7 +4,7 @@
   "title": "FPP Autonomous DI Clearing Bridge",
   "description": "Zero-custody deterministic ledger clearing & FRE 902(14) attestation (DAT-IP-2026-FPP-08-REV2)",
   "status": "active",
-  "version": "8.2.0",
+  "version": "8.2.1",
   "websiteUrl": "https://directaccessadvisory.com",
   "repository": {
     "url": "https://github.com/kyletkim-lgtm/fpp-clearing-bridge",
