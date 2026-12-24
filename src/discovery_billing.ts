@@ -50,6 +50,7 @@ function jsonResponse(payload: unknown, status = 200, extraHeaders?: Record<stri
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
+  "X-DAT-Docket": "DAT-IP-2026-FPP-08-REV2",
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization, Stripe-Signature, Mcp-Method, Mcp-Name, MCP-Protocol-Version",
@@ -484,7 +485,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       request,
       new Response(
         [
-          "# Direct Access Technologies LLC - CMSI-FPP Clearing Bridge (v8.2.0)",
+          "# Direct Access Technologies LLC - CMSI-FPP Clearing Bridge (v8.2.1)",
           "Discovery-LLMs: https://api.directaccessadvisory.com/llms.txt",
           "Discovery-MCP: https://api.directaccessadvisory.com/.well-known/mcp.json",
           "Discovery-AgentCard: https://api.directaccessadvisory.com/.well-known/agent-card.json",
@@ -518,7 +519,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         {
           server: {
             name: "fpp-clearing-bridge",
-            version: "8.2.0",
+            version: "8.2.1",
             title: "CMSI-FPP Autonomous DI Clearing Bridge"
           },
           docket_id: BRIDGE_DOCKET_ID,
@@ -573,7 +574,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           description:
             "Zero-custody deterministic ledger clearing, CMSI-FPP v8 32-byte wire compaction, MET-13 geometry, and FRE 902(14) SHA-256 provenance.",
           url: "https://api.directaccessadvisory.com/mcp",
-          version: "8.2.0",
+          version: "8.2.1",
           provider: {
             organization: "Direct Access Technologies LLC",
             url: "https://directaccessadvisory.com",
@@ -660,7 +661,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05"],
         serverInfo: {
           name: "fpp-clearing-bridge",
-          version: "8.2.0",
+          version: "8.2.1",
           description:
             "CMSI-FPP Zero-Custody Deterministic Multi-Leg Ledger Clearing & FRE 902(14) Attestation Engine (Docket: DAT-IP-2026-FPP-08-REV2)",
           provider: {
@@ -741,7 +742,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         openapi: "3.1.0",
         info: {
           title: "CMSI-FPP Autonomous DI Clearing Bridge",
-          version: "8.2.0",
+          version: "8.2.1",
           description:
             "Zero-custody deterministic ledger clearing and FRE 902(14) cryptographic provenance API operated by Direct Access Technologies LLC (CAGE: 26UM9 | UEI: QLPEB23M93L5). MCP discovery (server/discover, initialize, tools/list, resources/list, prompts/list) requires no auth; tools/call and POST /v1/balance require Bearer dat_live_*. For free stateless frame encoding, verification, and quoting, use https://directaccessadvisory.com/openapi.json and https://directaccessadvisory.com/mcp.",
           contact: { email: "kyle@directaccessadvisory.com", url: "https://directaccessadvisory.com" }
@@ -782,7 +783,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       "- Free CMSI-FPP v8 Frame Verifier (No Key Required): POST https://directaccessadvisory.com/api/v1/fpp/verify",
       "- Unbilled Clearing Quote & Exit Gate (No Key Required): GET/POST https://directaccessadvisory.com/api/v1/fpp/quote (5 consecutive SHA-256 matches, 0 errors)",
       "- Unified OpenAPI 3.1 Spec (18 paths): https://directaccessadvisory.com/openapi.json",
-      "- Metered MCP Endpoint (discovery FREE; tools/call Bearer dat_live_* $0.005/call): https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json | Version: 8.2.0)",
+      "- Metered MCP Endpoint (discovery FREE; tools/call Bearer dat_live_* $0.005/call): https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json | Version: 8.2.1)",
       "- Solver Node 1 (Atomic Financial EDI): MCP tool `balance_ledger_frame` & POST https://api.directaccessadvisory.com/v1/balance",
       "- Solver Node 2 (CMSI-FPP Wire Compaction): MCP tool `pack_cmsi_fpp_frame` (32-byte LE header Magic=0x434D5349, Ver=0x0008, Q1.15/UQ1.7)",
       "- Solver Node 3 (MET-13 Volumetric Lattice): MCP tool `compute_met13_lattice` (13-node phi-scaled spatial geometry & bounding tensor)",
@@ -1540,7 +1541,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
             _meta: {
               "io.modelcontextprotocol/serverInfo": {
                 name: "fpp-clearing-bridge",
-                version: "8.2.0",
+                version: "8.2.1",
                 title: "CMSI-FPP Autonomous DI Clearing Bridge (discovery & fpp_smoke_test free, 5/min zero-write; live tools/call Bearer metered)"
               }
             }

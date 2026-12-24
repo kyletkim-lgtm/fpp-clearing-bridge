@@ -920,7 +920,7 @@ async function handleProtectedRoutes(request: Request, env: Env): Promise<Respon
           id: rpc.id,
           result: {
             protocolVersion: negotiatedProto,
-            serverInfo: { name: "fpp-clearing-bridge", version: "8.2.0" },
+            serverInfo: { name: "fpp-clearing-bridge", version: "8.2.1" },
             capabilities: { tools: { listChanged: false } },
           },
         });
