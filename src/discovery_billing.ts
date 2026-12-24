@@ -818,6 +818,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     <h1>CMSI-FPP Autonomous DI Clearing Bridge (DAT-IP-2026-FPP-08-REV2)</h1>
     <p class="meta">Direct Access Technologies LLC | CAGE: 26UM9 | UEI: QLPEB23M93L5</p>
     <p id="status">Claiming one-time API key from Checkout session...</p>
+    <p id="retryWrap" style="display:none;"><button id="retryClaimBtn" type="button">Retry Claim</button></p>
     <div id="result" style="display:none;">
       <p><strong>Tenant ID:</strong> <span id="tenant"></span> | <strong>Credited Micro-Units:</strong> <span id="credits"></span><span id="balanceWrap" style="display:none;"> | <strong>Current Balance:</strong> <span id="balance"></span></span></p>
       <div id="newKeySection">
@@ -845,29 +846,32 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     document.getElementById("copyMcpBtn").addEventListener("click", (e) => {
       flashCopy(e.currentTarget, document.getElementById("mcpjson").textContent || "");
     });
-    (async () => {
+    (() => {
       const params = new URLSearchParams(window.location.search);
       const sid = (params.get("session_id") || "").trim();
-      if (sid && window.history && window.history.replaceState) {
-        window.history.replaceState({}, "", "/v1/billing/success");
-      }
       const statusEl = document.getElementById("status");
-      if (!sid) {
-        statusEl.textContent = "Missing ?session_id=cs_... query parameter.";
-        return;
-      }
-      try {
-        const res = await fetch("/v1/billing/claim?session_id=" + encodeURIComponent(sid), {
-          cache: "no-store",
-          referrerPolicy: "no-referrer"
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          statusEl.textContent = "Claim status (" + res.status + "): " + (data.error || "Unable to claim key.");
-          return;
+      const retryWrap = document.getElementById("retryWrap");
+      const retryBtn = document.getElementById("retryClaimBtn");
+      const MAX_ATTEMPTS = 12;
+      const RETRY_DELAY_MS = 1500;
+      let claiming = false;
+      let urlCleaned = false;
+
+      const clearSessionFromUrl = () => {
+        if (!urlCleaned && sid && window.history && window.history.replaceState) {
+          urlCleaned = true;
+          window.history.replaceState({}, "", "/v1/billing/success");
         }
+      };
+
+      const renderClaimSuccess = (data) => {
+        clearSessionFromUrl();
+        retryWrap.style.display = "none";
         document.getElementById("tenant").textContent = String(data.tenantId || "");
-        document.getElementById("credits").textContent = String(data.creditedMicroUnits || "");
+        document.getElementById("credits").textContent =
+          data.creditedMicroUnits !== undefined && data.creditedMicroUnits !== null
+            ? String(data.creditedMicroUnits)
+            : "";
         if (data.currentCreditMicroUnits !== undefined && data.currentCreditMicroUnits !== null) {
           document.getElementById("balance").textContent = String(data.currentCreditMicroUnits);
           document.getElementById("balanceWrap").style.display = "inline";
@@ -893,9 +897,66 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           }, null, 2);
         }
         document.getElementById("result").style.display = "block";
-      } catch (err) {
-        statusEl.textContent = "Network error claiming key: " + (err && err.message ? err.message : "unknown");
+      };
+
+      const runClaimLoop = async () => {
+        if (claiming) return;
+        claiming = true;
+        retryWrap.style.display = "none";
+        try {
+          for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            try {
+              const res = await fetch("/v1/billing/claim?session_id=" + encodeURIComponent(sid), {
+                cache: "no-store",
+                referrerPolicy: "no-referrer"
+              });
+              let data = {};
+              try {
+                data = await res.json();
+              } catch (_e) {}
+
+              if (res.ok) {
+                renderClaimSuccess(data);
+                return;
+              }
+
+              if (res.status === 404 || res.status >= 500) {
+                if (attempt < MAX_ATTEMPTS) {
+                  statusEl.textContent = "Waiting for Stripe webhook confirmation (attempt " + attempt + "/" + MAX_ATTEMPTS + ")...";
+                  await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+                  continue;
+                }
+                statusEl.textContent = "Claim status (" + res.status + "): " + (data.error || "Webhook confirmation still pending. Click Retry Claim or contact kyle@directaccessadvisory.com.");
+                retryWrap.style.display = "block";
+                return;
+              }
+
+              clearSessionFromUrl();
+              statusEl.textContent = "Claim status (" + res.status + "): " + (data.error || "Unable to claim key.");
+              return;
+            } catch (err) {
+              if (attempt < MAX_ATTEMPTS) {
+                statusEl.textContent = "Network hiccup while claiming key (attempt " + attempt + "/" + MAX_ATTEMPTS + ")...";
+                await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+                continue;
+              }
+              statusEl.textContent = "Network error claiming key: " + (err && err.message ? err.message : "unknown");
+              retryWrap.style.display = "block";
+              return;
+            }
+          }
+        } finally {
+          claiming = false;
+        }
+      };
+
+      if (!sid) {
+        statusEl.textContent = "Missing ?session_id=cs_... query parameter.";
+        return;
       }
+
+      retryBtn.addEventListener("click", () => { runClaimLoop(); });
+      runClaimLoop();
     })();
   </script>
 </body>
@@ -1172,7 +1233,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     }
 
     // 5c. Settled checkout or recurring invoice.paid (atomic provisioning + idempotency marker)
-    if (eventType === "checkout.session.completed" || eventType === "invoice.paid") {
+    if (eventType === "checkout.session.completed" || eventType === "checkout.session.async_payment_succeeded" || eventType === "invoice.paid") {
       if (obj.payment_status === "unpaid") {
         await env.FPP_LEDGER.prepare(
           "INSERT OR IGNORE INTO processed_stripe_events (event_id, event_type, processed_at) VALUES (?1, ?2, ?3)"
@@ -1224,7 +1285,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
              WHERE tenant_id = ?3`
           ).bind(creditedMicroUnits, nowIso, existingTenantId)
         );
-        if (eventType === "checkout.session.completed") {
+        if (eventType === "checkout.session.completed" || eventType === "checkout.session.async_payment_succeeded") {
           stmts.push(
             env.FPP_LEDGER.prepare(
               `INSERT OR IGNORE INTO stripe_key_claims (session_id, raw_api_key, tenant_id, credited_micro_units, created_at, claimed_at)
