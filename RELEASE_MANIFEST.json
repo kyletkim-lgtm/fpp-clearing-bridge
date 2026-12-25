@@ -1,0 +1,28 @@
+{
+  "name": "com.directaccessadvisory/fpp-clearing-bridge",
+  "version": "8.2.1",
+  "generatedAtUtc": "2026-12-25T07:20:02Z",
+  "entity": "Direct Access Technologies LLC",
+  "cage": "26UM9",
+  "uei": "QLPEB23M93L5",
+  "docket": "DAT-IP-2026-FPP-08-REV2",
+  "endpoint": "https://api.directaccessadvisory.com/mcp",
+  "gateA5": {
+    "status": "PASS",
+    "settledAtUtc": "2026-12-25T06:48:56Z",
+    "txHash": "0x4e42f3dd3fc33f2bd6b51c42874e21be8d15a99a42b1e17ca21153326af38fad",
+    "network": "eip155:8453",
+    "amountAtomic": "50000",
+    "payToWalletLabel": "Trust Wallet",
+    "payTo": "0x91c418A009fc5747a3a270ABB51efC7eF667FeE5",
+    "payerWalletLabel": "Exodus",
+    "bazaarOffset": 55000
+  },
+  "sha256": {
+    "server.json": "e14e531cdec165cbedbf25359470d75d4c56c1c26c6bb18a4bfc18d385644708",
+    "wrangler.toml": "ba038390380cb34944eb7afe62d6c8ebea67ff4822789ed36ff3eb4454220ab5",
+    "package.json": "b1380da2c62a1b562ad179fb8797c78fca9037e86501caa442801bee9554cde6",
+    "src/mpp_gate.ts": "8523eba2b730d43582b0a502d9e33454d7b999709a587158542b8515f40acc51",
+    "LICENSE": "6182b51a4a5670b4ea7fe35f09de347704871b8eb0646238a8791e8f8d388832"
+  }
+}

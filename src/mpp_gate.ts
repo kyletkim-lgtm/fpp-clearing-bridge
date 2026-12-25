@@ -213,8 +213,14 @@ function buildBazaarExtension(routeKey: string) {
                 params: {
                   name: 'balance_ledger_frame',
                   arguments: {
+                    tenantId: 'TENANT-DEMO-01',
                     currency: 'USD',
-                    legs: ['10.00', '-10.00'],
+                    scale: 2,
+                    legs: [
+                      { id: 'ESCROW_A', rawDecimal: '33.3340' },
+                      { id: 'ESCROW_B', rawDecimal: '33.3340' },
+                      { id: 'ESCROW_C', rawDecimal: '33.3340' },
+                    ],
                   },
                 },
               },
