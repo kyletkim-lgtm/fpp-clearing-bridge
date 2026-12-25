@@ -1,5 +1,5 @@
 import { handlePublicDiscoveryAndWebhook, refundIfFailedMeteredCall } from "./discovery_billing";
-import { handleStripeEgressHealth, tryMppChallengeForRequest } from "./mpp_gate";
+import { handleStripeEgressHealth, handleX402CdpHealth, tryMppChallengeForRequest } from "./mpp_gate";
 export interface Env {
   FPP_LEDGER: D1Database;
   API_SHARED_KEY?: string;
@@ -659,6 +659,8 @@ async function exportCsv(){
 async function handleInnerFetch(request: Request, env: Env): Promise<Response> {
   const stripeHealth = await handleStripeEgressHealth(request, env as any);
   if (stripeHealth) return stripeHealth;
+  const x402Health = await handleX402CdpHealth(request, env as any);
+  if (x402Health) return x402Health;
   const mppPreGate = await tryMppChallengeForRequest(request, env as any, async (rawBody: string) => {
     const mppHeaders = new Headers(request.headers);
     mppHeaders.delete("X-FPP-Authenticated-Tenant");

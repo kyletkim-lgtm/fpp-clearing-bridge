@@ -297,43 +297,76 @@ function isUniqueConstraintError(err: unknown): boolean {
   return /UNIQUE constraint failed/i.test(msg);
 }
 
+type X402BuildEnv = {
+  X402_PAY_TO?: string;
+  X402_NETWORK?: string;
+  X402_ASSET?: string;
+  X402_USDC_AMOUNT?: string;
+  CDP_API_KEY_ID?: string;
+  CDP_API_KEY_SECRET?: string;
+};
+
 function buildX402Payload(
   url: string,
   unitCost: number,
   tenantId: string | null,
   remainingMicroUnits: number,
-  errorMsg = "Payment Required: Prepaid micro-unit balance exhausted"
+  errorMsg = "Payment Required: Prepaid micro-unit balance exhausted",
+  env?: X402BuildEnv
 ): string {
+  const accepts: Array<Record<string, unknown>> = [
+    {
+      scheme: "dat-prepaid-or-stripe",
+      network: "fiat:usd",
+      amount: String(unitCost),
+      asset: "MICRO_USD",
+      payTo: STRIPE_CHECKOUT_LINKS.prepaid_api_credits,
+      extra: {
+        tenantId,
+        remainingMicroUnits,
+        humanCheckoutUrl: STRIPE_CHECKOUT_LINKS.prepaid_api_credits
+      }
+    }
+  ];
+
+  const x402PayTo = env?.X402_PAY_TO?.trim() ?? "";
+  const cdpReady = Boolean(env?.CDP_API_KEY_ID?.trim() && env?.CDP_API_KEY_SECRET?.trim());
+  if (x402PayTo && /^0x[0-9a-fA-F]{40}$/.test(x402PayTo) && cdpReady) {
+    accepts.push({
+      scheme: "exact",
+      network: env?.X402_NETWORK?.trim() || "eip155:8453",
+      amount: env?.X402_USDC_AMOUNT?.trim() || "50000",
+      asset: env?.X402_ASSET?.trim() || "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      payTo: x402PayTo,
+      maxTimeoutSeconds: 300,
+      extra: {
+        name: "USD Coin",
+        version: "2",
+        assetTransferMethod: "eip3009"
+      }
+    });
+  }
+
   const x402Req = {
     x402Version: 2,
     error: errorMsg,
     resource: {
       url,
-      description: `CMSI-FPP metered clearing call ($${(unitCost / 1_000_000).toFixed(3)} / ${unitCost} micro-USD)`,
+      description: `CMSI-FPP metered clearing call ($${(unitCost / 1_000_000).toFixed(3)} prepaid Bearer, $0.05 Base USDC x402, or $0.50 Stripe SPT)`,
       mimeType: "application/json"
     },
-    accepts: [
-      {
-        scheme: "dat-prepaid-or-stripe",
-        network: "fiat:usd",
-        amount: String(unitCost),
-        asset: "MICRO_USD",
-        payTo: STRIPE_CHECKOUT_LINKS.prepaid_api_credits,
-        extra: {
-          tenantId,
-          remainingMicroUnits,
-          humanCheckoutUrl: STRIPE_CHECKOUT_LINKS.prepaid_api_credits
-        }
-      }
-    ]
+    accepts
   };
-  return btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(x402Req))));
+  const bytes = new TextEncoder().encode(JSON.stringify(x402Req));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
 }
 
 function buildOnboardingBody(unitCost: number, errorMsg: string) {
   return {
     error: errorMsg,
-    note: "MCP server/discover, initialize, notifications/*, ping, tools/list, resources/list, prompts/list, and fpp_smoke_test require no auth on this endpoint; metered tools/call and POST /v1/balance require Bearer dat_live_* ($0.005/call). For free stateless encode/verify/quote tools, use https://directaccessadvisory.com/mcp.",
+    note: "MCP server/discover, initialize, notifications/*, ping, tools/list, resources/list, prompts/list, and fpp_smoke_test require no auth; metered tools/call accepts prepaid Bearer dat_live_* ($0.005/call via $49 pack), Base USDC x402 v2 exact ($0.05/call on eip155:8453 via PAYMENT-SIGNATURE), or direct Stripe SPT ($0.50/call via WWW-Authenticate: Payment). Free stateless tools: https://directaccessadvisory.com/mcp.",
     x402Version: 2,
     freeSmokeTestTool: "fpp_smoke_test",
     unitPriceMicroUsd: unitCost,
@@ -633,7 +666,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           name_for_model: "fpp_clearing_bridge",
           description_for_human: "Zero-custody deterministic ledger clearing and FRE 902(14) cryptographic attestation.",
           description_for_model:
-            "Deterministic multi-leg decimal clearing, 32-byte CMSI-FPP framing, and FRE 902(14) SHA-256 receipts. Free discovery via POST /mcp (server/discover, initialize, tools/list); metered tools/call via Bearer dat_live_* ($0.005/call).",
+            "Deterministic multi-leg decimal clearing, 32-byte CMSI-FPP framing, and FRE 902(14) SHA-256 receipts. Free discovery via POST /mcp; metered tools/call via Bearer dat_live_* ($0.005/call prepaid), Base USDC x402 v2 ($0.05/call on eip155:8453), or Stripe SPT ($0.50/call).",
           auth: { type: "service_http", authorization_type: "bearer", checkout_url: STRIPE_CHECKOUT_LINKS.prepaid_api_credits },
           api: { type: "openapi", url: "https://api.directaccessadvisory.com/openapi.json" },
           mcp_server_card: "https://api.directaccessadvisory.com/.well-known/mcp.json",
@@ -759,7 +792,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           "/mcp": {
             post: {
               summary:
-                "JSON-RPC 2.0 MCP transport: server/discover, initialize, tools/list, resources/list, prompts/list, ping are open (no auth); tools/call requires Bearer dat_live_* ($0.005/call)",
+                "JSON-RPC 2.0 MCP transport: discovery methods and fpp_smoke_test are open (no auth); metered tools/call accepts Bearer dat_live_* ($0.005/call prepaid), Base USDC x402 v2 exact ($0.05/call, eip155:8453), or Stripe SPT ($0.50/call)",
               security: []
             }
           },
@@ -783,7 +816,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       "- Free CMSI-FPP v8 Frame Verifier (No Key Required): POST https://directaccessadvisory.com/api/v1/fpp/verify",
       "- Unbilled Clearing Quote & Exit Gate (No Key Required): GET/POST https://directaccessadvisory.com/api/v1/fpp/quote (5 consecutive SHA-256 matches, 0 errors)",
       "- Unified OpenAPI 3.1 Spec (18 paths): https://directaccessadvisory.com/openapi.json",
-      "- Metered MCP Endpoint (discovery FREE; tools/call Bearer dat_live_* $0.005/call): https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json | Version: 8.2.1)",
+      "- Metered MCP Endpoint (discovery FREE; tools/call: Bearer dat_live_* $0.005/call prepaid | Base USDC x402 v2 $0.05/call on eip155:8453 | Stripe SPT $0.50/call): https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json | Version: 8.2.1)",
       "- Solver Node 1 (Atomic Financial EDI): MCP tool `balance_ledger_frame` & POST https://api.directaccessadvisory.com/v1/balance",
       "- Solver Node 2 (CMSI-FPP Wire Compaction): MCP tool `pack_cmsi_fpp_frame` (32-byte LE header Magic=0x434D5349, Ver=0x0008, Q1.15/UQ1.7)",
       "- Solver Node 3 (MET-13 Volumetric Lattice): MCP tool `compute_met13_lattice` (13-node phi-scaled spatial geometry & bounding tensor)",
@@ -1625,11 +1658,11 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
   if (!token) {
     if (isMcpRpcContext && mcpRpcMethod === "tools/call") {
       const toolLabel = mcpRpcToolName ? ` (${mcpRpcToolName.slice(0, 64)})` : "";
-      const payMsg = `Payment Required: Metered tools/call${toolLabel} requires Bearer dat_live_* API key ($${(unitCost / 1_000_000).toFixed(3)}/call). Run fpp_smoke_test free with no key or purchase prepaid credits via onboardingCheckoutLinks.`;
+      const payMsg = `Payment Required: Metered tools/call${toolLabel} accepts Bearer dat_live_* ($${(unitCost / 1_000_000).toFixed(3)}/call prepaid), Base USDC x402 v2 ($0.05/call, eip155:8453), or Stripe SPT ($0.50/call). Run fpp_smoke_test free with no key.`;
       return jsonResponse(
         { jsonrpc: "2.0", id: mcpRpcId, error: { code: -32002, message: payMsg, data: buildOnboardingBody(unitCost, payMsg) } },
         402,
-        { "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, null, 0, payMsg), "Access-Control-Expose-Headers": "PAYMENT-REQUIRED" }
+        { "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, null, 0, payMsg, env), "Access-Control-Expose-Headers": "PAYMENT-REQUIRED" }
       );
     }
     return unauthorizedResponse("Unauthorized: Bearer API key required");
@@ -1669,7 +1702,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         },
         402,
         {
-          "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, row.tenant_id, row.credit_micro_units),
+          "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, row.tenant_id, row.credit_micro_units, undefined, env),
           "Access-Control-Expose-Headers": "PAYMENT-REQUIRED"
         }
       );
@@ -1706,7 +1739,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           },
           402,
           {
-            "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, row.tenant_id, remaining),
+            "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, row.tenant_id, remaining, undefined, env),
             "Access-Control-Expose-Headers": "PAYMENT-REQUIRED"
           }
         );
