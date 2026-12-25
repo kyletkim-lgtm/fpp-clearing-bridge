@@ -13,3 +13,5 @@ mcp_config.json
 *.key
 *.bak
 *.hex
+*.bak_*
+OUTREACH_STAGING.txt

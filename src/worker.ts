@@ -1,9 +1,13 @@
 import { handlePublicDiscoveryAndWebhook, refundIfFailedMeteredCall } from "./discovery_billing";
+import { handleStripeEgressHealth, tryMppChallengeForRequest } from "./mpp_gate";
 export interface Env {
   FPP_LEDGER: D1Database;
   API_SHARED_KEY?: string;
   REQUIRE_PAYMENT_GATE?: string;
   UNIT_PRICE_MICRO_USD?: string;
+  STRIPE_SECRET_KEY?: string;
+  STRIPE_BUSINESS_PROFILE_ID?: string;
+  MPP_SECRET_KEY?: string;
   LIGHTNING_NODE_ENDPOINT?: string;
 }
 
@@ -653,6 +657,25 @@ async function exportCsv(){
 </html>`;
 
 async function handleInnerFetch(request: Request, env: Env): Promise<Response> {
+  const stripeHealth = await handleStripeEgressHealth(request, env as any);
+  if (stripeHealth) return stripeHealth;
+  const mppPreGate = await tryMppChallengeForRequest(request, env as any, async (rawBody: string) => {
+    const mppHeaders = new Headers(request.headers);
+    mppHeaders.delete("X-FPP-Authenticated-Tenant");
+    mppHeaders.delete("X-FPP-Debited-Key-Hash");
+    mppHeaders.delete("X-FPP-Debited-Micro-Units");
+    if (env.API_SHARED_KEY) {
+      mppHeaders.set("Authorization", `Bearer ${env.API_SHARED_KEY}`);
+    }
+    mppHeaders.set("X-FPP-Authenticated-Tenant", "mpp_spt_verified");
+    const mppReq = new Request(request.url, {
+      method: request.method,
+      headers: mppHeaders,
+      body: rawBody,
+    });
+    return handleProtectedRoutes(mppReq, env);
+  });
+  if (mppPreGate) return mppPreGate;
   const publicOrAuthGate = await handlePublicDiscoveryAndWebhook(request, env as any);
   if (publicOrAuthGate instanceof Response) return publicOrAuthGate;
   const gatedReq = publicOrAuthGate;
@@ -1353,4 +1376,6 @@ async function __datRecord401Audit(req: Request, env: Env, res: Response): Promi
     await db.prepare("INSERT INTO edge_401_audit (worker_name,host,method,path,auth_scheme,error_code,asn,as_org,country,ua_short,created_at_utc) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)").bind("fpp-clearing-bridge", u.hostname.toLowerCase(), req.method, u.pathname.slice(0, 200), scheme, errCode, Number(cf.asn || 0), String(cf.asOrganization || "UNKNOWN").slice(0, 120), String(cf.country || "XX").slice(0, 8), ua, new Date().toISOString()).run();
   } catch {}
 }
+
+
 

@@ -1,0 +1,7 @@
+{
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "mppx": "^0.24.0",
+    "stripe": "^23.4.0"
+  }
+}
