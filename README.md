@@ -1,39 +1,30 @@
-# CMSI-FPP Autonomous DI Clearing Bridge (`DAT-IP-2026-FPP-08-REV2`)
+# fpp-clearing-bridge (`v8.2.1`)
 
-**Eliminate multi-leg payout rounding drift, sub-cent penny variance, and reconciliation discrepancies** across marketplace payouts, Stripe Connect splits, treasury allocations, and QuickBooks Online ledgers.
+**Eliminate multi-leg payout rounding discrepancies. Verify every clearing result.**
 
-Operated by **Direct Access Technologies LLC** (SAM.gov Active | CAGE: `26UM9` | UEI: `QLPEB23M93L5` | Contact: `kyle@directaccessadvisory.com`).
+Multi-leg payout splits (Stripe Connect, marketplace payouts, treasury allocations, and QuickBooks Online reconciliation) routinely accumulate sub-cent rounding drift. `fpp-clearing-bridge` reconciles legs to exact integer cents and returns a deterministic SHA-256 verification receipt—without taking custody of funds or storing client files.
 
-## Quickstart (`mcp.json`)
+- **Official MCP Registry:** `com.directaccessadvisory/fpp-clearing-bridge` (`v8.2.1`)
+- **Metered MCP Endpoint:** `https://api.directaccessadvisory.com/mcp`
+- **Free Encoding/Verify Gateway (`v1.3.0`):** `https://directaccessadvisory.com/mcp`
+- **Ed25519 Domain Proof:** `https://directaccessadvisory.com/.well-known/mcp-registry-auth`
+- **Entity:** Direct Access Technologies LLC (CAGE: `26UM9` | UEI: `QLPEB23M93L5`)
 
-1. **Provision Prepaid API Credits (`$0.005` / `5,000` micro-units per frame):**
-   https://buy.stripe.com/6oU00i666dxe0CV5WfeEo0a
-2. **Claim Your Bearer Key (`dat_live_*`):**
-   - **Browser Handoff:** `https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}`
-   - **Programmatic JSON:** `GET https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}`
-3. **Add to Cursor, Windsurf, Cline, or Claude Desktop (`mcp.json`):**
+---
 
-    {
-      "mcpServers": {
-        "fpp-clearing-bridge": {
-          "url": "https://api.directaccessadvisory.com/mcp",
-          "headers": {
-            "Authorization": "Bearer YOUR_DAT_LIVE_API_KEY"
-          }
-        }
-      }
+## 1. 60-Second Free Test (No Key Required)
+
+Run `fpp_smoke_test` directly against the live `v8.2.1` endpoint before buying credits:
+
+```bash
+curl -sS -X POST [https://api.directaccessadvisory.com/mcp](https://api.directaccessadvisory.com/mcp) \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {
+      "name": "fpp_smoke_test",
+      "arguments": {}
     }
-
-## Tool: `balance_ledger_frame`
-
-- **Deterministic Zero-Float Math:** Clears arbitrary-precision decimal legs into exact minor units using a persistent per-tenant non-negative micro-unit parity register—zero penny loss, zero floating-point drift.
-- **Zero-Custody Architecture:** Client principal funds never touch Direct Access Technologies LLC; mathematical clearing and cryptographic attestation only.
-- **FRE 902(14) Evidentiary Proof:** Every cleared frame emits a canonical 32-byte Little-Endian micro-header (`Magic=0x434D5349`, `Ver=0x0008`) and SHA-256 digest verifiable publicly with zero authentication at `GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}`.
-
-## Discovery & Specification Endpoints
-
-- **Official MCP Registry:** `com.directaccessadvisory/fpp-clearing-bridge`
-- **Streamable HTTP MCP Endpoint:** `https://api.directaccessadvisory.com/mcp`
-- **MCP Server Cards:** `https://directaccessadvisory.com/.well-known/mcp.json` & `https://api.directaccessadvisory.com/.well-known/mcp.json`
-- **OpenAPI 3.1 Spec:** `https://api.directaccessadvisory.com/openapi.json`
-- **DI Crawler Index:** `https://directaccessadvisory.com/llms.txt`
+  }'
