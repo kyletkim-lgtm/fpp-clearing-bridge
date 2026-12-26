@@ -596,6 +596,57 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     return Response.redirect("https://api.directaccessadvisory.com/.well-known/mcp.json", 302);
   }
 
+  if (isGetOrHead && (path === "/.well-known/x402" || path === "/.well-known/x402.json")) {
+    const xEnv = env as unknown as Record<string, string | undefined>;
+    const xNet = xEnv.X402_NETWORK || "eip155:8453";
+    const xAsset = xEnv.X402_ASSET || "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+    const xPayTo = xEnv.X402_PAY_TO || "0x91c418A009fc5747a3a270ABB51efC7eF667FeE5";
+    const xAmount = xEnv.X402_USDC_AMOUNT || "50000";
+    return withHeadSupport(
+      request,
+      jsonResponse(
+        {
+          version: 1,
+          x402Version: 2,
+          provider: "Direct Access Technologies LLC",
+          service: "fpp-clearing-bridge",
+          serviceVersion: "8.2.1",
+          docket: BRIDGE_DOCKET_ID,
+          resources: ["https://api.directaccessadvisory.com/mcp"],
+          payment: {
+            scheme: "exact",
+            network: xNet,
+            asset: xAsset,
+            payTo: xPayTo,
+            amount: xAmount,
+            priceUsd: 0.05,
+            headerChallenge: "PAYMENT-REQUIRED",
+            headerSignature: "PAYMENT-SIGNATURE"
+          },
+          alternatives: {
+            prepaidApiKeyUsdPerCall: 0.005,
+            prepaidEntryMinimumUsd: 25,
+            prepaidEntryCalls: 5000,
+            prepaidCheckoutUrl: PUBLIC_STRIPE_CHECKOUT_LINKS.prepaid_api_credits,
+            stripeSptUsdPerCall: 0.5
+          },
+          freeSmokeTest: {
+            endpoint: "https://api.directaccessadvisory.com/mcp",
+            method: "POST",
+            tool: "fpp_smoke_test",
+            authRequired: false
+          },
+          discovery: {
+            mcpServerCard: "https://api.directaccessadvisory.com/.well-known/mcp.json",
+            llmsTxt: "https://api.directaccessadvisory.com/llms.txt",
+            openApi: "https://api.directaccessadvisory.com/openapi.json"
+          }
+        },
+        200
+      )
+    );
+  }
+
   if (
     isGetOrHead &&
     (path === "/.well-known/agent-card.json" ||

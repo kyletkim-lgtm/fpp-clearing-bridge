@@ -1222,12 +1222,23 @@ export default {
     const reqPath = reqUrl.pathname;
     const isMcpPost = request.method === "POST" && reqPath === "/mcp";
     const isDiscoveryGet =
-      request.method === "GET" &&
+      (request.method === "GET" || request.method === "HEAD") &&
       (reqPath === "/.well-known/mcp.json" ||
+        reqPath === "/.well-known/mcp/server-card.json" ||
+        reqPath === "/.well-known/x402" ||
+        reqPath === "/.well-known/x402.json" ||
+        reqPath === "/.well-known/agent-card.json" ||
         reqPath === "/llms.txt" ||
+        reqPath === "/ai.txt" ||
         reqPath === "/openapi.json" ||
         reqPath === "/robots.txt" ||
         reqPath === "/");
+    const isFunnelApi =
+      reqPath === "/v1/balance" ||
+      reqPath === "/v1/billing/claim" ||
+      reqPath === "/v1/billing/success" ||
+      reqPath.startsWith("/v1/verify/");
+    const isTrackedFunnel = isMcpPost || isDiscoveryGet || isFunnelApi;
     const cLen = Number(request.headers.get("Content-Length") || 0);
     const reqClone = isMcpPost && cLen <= 65536 ? request.clone() : null;
 
@@ -1236,9 +1247,18 @@ export default {
 
     if (ctx && typeof ctx.waitUntil === "function") {
       if (out.status === 401) {
-        reqClone?.body?.cancel().catch(() => {});
-        ctx.waitUntil(__datRecord401Audit(request, env, out));
-      } else if ((isMcpPost || isDiscoveryGet) && (out.status < 400 || out.status === 429)) {
+        if (isTrackedFunnel) {
+          ctx.waitUntil(
+            Promise.all([
+              __datRecord401Audit(request, env, out),
+              __datRecordMcpTelemetry(reqClone, request, env, out.status, isMcpPost)
+            ])
+          );
+        } else {
+          reqClone?.body?.cancel().catch(() => {});
+          ctx.waitUntil(__datRecord401Audit(request, env, out));
+        }
+      } else if (isTrackedFunnel) {
         ctx.waitUntil(__datRecordMcpTelemetry(reqClone, request, env, out.status, isMcpPost));
       } else {
         reqClone?.body?.cancel().catch(() => {});
@@ -1332,15 +1352,32 @@ async function __datRecordMcpTelemetry(
         rpcMethod === "tools/call" &&
         (toolName === "fpp_smoke_test" || (toolName === "balance_ledger_frame" && isSmokeArg))
       ) {
-        logPath = `/mcp#smoke:${toolName}`;
-        gateLabel = status === 429 ? "MCP Smoke 429" : "MCP Smoke Test";
+        logPath = "/mcp#smoke:" + toolName;
+        gateLabel = status === 429 ? "MCP Smoke 429" : status >= 400 ? "MCP Smoke " + status : "MCP Smoke Test";
       } else if (rpcMethod === "tools/call" && toolName) {
-        logPath = `/mcp#call:${toolName}`;
-        gateLabel = "MCP Tool Call";
+        logPath = "/mcp#call:" + toolName;
+        gateLabel = status === 402 ? "MCP 402 Paywall" : status === 401 ? "MCP 401 Auth" : status >= 400 ? "MCP Call " + status : "MCP Tool Call";
       } else {
-        logPath = `/mcp#${rpcMethod}`;
-        gateLabel = rpcMethod === "initialize" || rpcMethod === "tools/list" ? "MCP Discovery" : "MCP RPC";
+        logPath = "/mcp#" + rpcMethod;
+        gateLabel = status === 402 ? "MCP 402 Paywall" : status >= 400 ? "MCP RPC " + status : (rpcMethod === "initialize" || rpcMethod === "tools/list" ? "MCP Discovery" : "MCP RPC");
       }
+    } else if (isMcpPost) {
+      logPath = "/mcp#oversized";
+      gateLabel = "MCP Oversized " + status;
+    } else if (u.pathname === "/v1/balance") {
+      logPath = "/v1/balance";
+      gateLabel = status === 402 ? "REST 402 Paywall" : status === 401 ? "REST 401 Auth" : status >= 400 ? "REST Balance " + status : "REST Balance OK";
+    } else if (u.pathname === "/v1/billing/claim") {
+      logPath = "/v1/billing/claim";
+      gateLabel = status < 400 ? "Billing Claim OK" : "Billing Claim " + status;
+    } else if (u.pathname === "/v1/billing/success") {
+      logPath = "/v1/billing/success";
+      gateLabel = status < 400 ? "Billing Success" : "Billing Success " + status;
+    } else if (u.pathname.startsWith("/v1/verify/")) {
+      logPath = "/v1/verify/:hash";
+      gateLabel = status < 400 ? "FRE 902(14) Verify" : "Verify " + status;
+    } else if (u.pathname === "/.well-known/x402" || u.pathname === "/.well-known/x402.json") {
+      gateLabel = "x402 Discovery";
     }
 
     const phaseGate = `${gateLabel} | ${callerTag}`.slice(0, 96);
