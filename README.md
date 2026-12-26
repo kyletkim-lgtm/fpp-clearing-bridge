@@ -1,10 +1,10 @@
-# fpp-clearing-bridge (`v8.2.1`)
+# fpp-clearing-bridge (`v8.2.2`)
 
 **Eliminate multi-leg payout rounding discrepancies. Verify every clearing result.**
 
 Multi-leg payout splits (Stripe Connect, marketplace payouts, treasury allocations, and QuickBooks Online reconciliation) routinely accumulate sub-cent rounding drift. `fpp-clearing-bridge` reconciles legs to exact integer cents and returns a deterministic SHA-256 verification receipt -- without taking custody of funds or storing client files.
 
-- **Official MCP Registry:** `com.directaccessadvisory/fpp-clearing-bridge` (`v8.2.1`)
+- **Official MCP Registry:** `com.directaccessadvisory/fpp-clearing-bridge`
 - **Metered MCP Endpoint:** `https://api.directaccessadvisory.com/mcp`
 - **Free Encoding/Verify Gateway (`v1.3.0`):** `https://directaccessadvisory.com/mcp`
 - **Ed25519 Domain Public Key (MCP Registry Namespace Ownership):** `https://directaccessadvisory.com/.well-known/mcp-registry-auth` *(publishes the domain Ed25519 public-key record verified by the Official MCP Registry against signed `com.directaccessadvisory/*` namespace manifests; fetching this file alone returns the public key rather than a standalone detached signature)*
@@ -14,7 +14,7 @@ Multi-leg payout splits (Stripe Connect, marketplace payouts, treasury allocatio
 
 ## 1. 60-Second Free Test (No Key Required)
 
-Run `fpp_smoke_test` (free, zero-write, 5/min) directly against the live `v8.2.1` endpoint before buying credits:
+Run `fpp_smoke_test` (free, zero-write, 5/min) directly against the live `v8.2.2` endpoint before buying credits:
 
 ```bash
 curl -sS -X POST https://api.directaccessadvisory.com/mcp \
@@ -30,7 +30,7 @@ curl -sS -X POST https://api.directaccessadvisory.com/mcp \
   }'
 ```
 
-*(Note: `fpp_smoke_test` lives on `api.directaccessadvisory.com/mcp` `v8.2.1` and is listed in `/.well-known/mcp.json`. The separate zero-auth gateway at `directaccessadvisory.com/mcp` `v1.3.0` exposes `fpp_verify_frame`, `fpp_encode_frame`, `fpp_clear_quote`, and `fpp_canonical_state`.)*
+*(Note: `fpp_smoke_test` lives on `api.directaccessadvisory.com/mcp` `v8.2.2` and is listed in `/.well-known/mcp.json`. The separate zero-auth gateway at `directaccessadvisory.com/mcp` `v1.3.0` exposes `fpp_verify_frame`, `fpp_encode_frame`, `fpp_clear_quote`, and `fpp_canonical_state`.)*
 
 ---
 
@@ -84,7 +84,7 @@ All three rails execute the exact same clearing logic; choose based on convenien
 | Rail | Price / Call | Minimum / Access | Best For |
 | :--- | :---: | :---: | :--- |
 | **Prepaid Stripe API Key (Default Entry)** | **`$0.005`** | **`$25` minimum (`5,000` calls)** | Developers & recurring production workflows |
-| **Base USDC `x402` v2** | `$0.05` | Pay-per-call (`eip155:8453`, `50000` atomic USDC) | Autonomous agents with Base wallets |
+| **Base USDC `x402` v2** | `$0.01` | Pay-per-call (`eip155:8453`, `10000` atomic USDC) | Autonomous agents with Base wallets |
 | **Stripe SPT (`WWW-Authenticate: Payment`)** | `$0.50` | Pay-per-call card charge | Ad-hoc / zero-prepay Stripe agent clients |
 
 - **Default Entry Stripe Checkout ($25 = 5,000 calls):** https://buy.stripe.com/6oU00i666dxe0CV5WfeEo0a
@@ -125,14 +125,14 @@ Returns `{ "apiKey": "dat_live_REDACTED", "tenantId": "...", "creditedMicroUnits
 ## 5. Autonomous DI Decision Sequence & Endpoints
 
 1. Discover manifest: `GET https://api.directaccessadvisory.com/.well-known/mcp.json` or `GET https://api.directaccessadvisory.com/llms.txt`.
-2. Verify live rail free: call `fpp_smoke_test` on `https://api.directaccessadvisory.com/mcp` (`v8.2.1`).
-3. Authenticate via prepaid `Authorization: Bearer dat_live_*` ($0.005/call via $25 checkout -> `GET /v1/billing/claim?session_id=...`) or satisfy HTTP `402` via Base USDC `x402` ($0.05/call) / Stripe SPT ($0.50/call).
+2. Verify live rail free: call `fpp_smoke_test` on `https://api.directaccessadvisory.com/mcp` (`v8.2.2`).
+3. Authenticate via prepaid `Authorization: Bearer dat_live_*` ($0.005/call via $25 checkout -> `GET /v1/billing/claim?session_id=...`) or satisfy HTTP `402` via Base USDC `x402` ($0.01/call) / Stripe SPT ($0.50/call).
 4. Execute `balance_ledger_frame` and verify the returned SHA-256 digest at `GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}`.
 
 | Endpoint | Version | Auth | Exposed Tools |
 | :--- | :---: | :---: | :--- |
 | `https://directaccessadvisory.com/mcp` | `v1.3.0` | None | `fpp_verify_frame`, `fpp_encode_frame`, `fpp_clear_quote`, `fpp_canonical_state` |
-| `https://api.directaccessadvisory.com/mcp` | `v8.2.1` | Free for discovery & `fpp_smoke_test`; paid for metered calls | `fpp_smoke_test` (FREE), `balance_ledger_frame`, `pack_cmsi_fpp_frame`, `compute_met13_lattice`, `attest_fre_902_14` |
+| `https://api.directaccessadvisory.com/mcp` | `v8.2.2` | Free for discovery & `fpp_smoke_test`; paid for metered calls | `fpp_smoke_test` (FREE), `balance_ledger_frame`, `pack_cmsi_fpp_frame`, `compute_met13_lattice`, `attest_fre_902_14` |
 
 - **Report integration blockers or request an evaluation:** https://directaccessadvisory.com/feedback?product=fpp-clearing-bridge
 - **Agent discovery:** `https://api.directaccessadvisory.com/.well-known/mcp.json` | `https://api.directaccessadvisory.com/llms.txt`

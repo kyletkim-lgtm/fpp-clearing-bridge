@@ -1,7 +1,7 @@
 {
   "name": "com.directaccessadvisory/fpp-clearing-bridge",
-  "version": "8.2.1",
-  "generatedAtUtc": "2026-12-25T07:20:02Z",
+  "version": "8.2.2",
+  "generatedAtUtc": "2026-12-26T21:14:19Z",
   "entity": "Direct Access Technologies LLC",
   "cage": "26UM9",
   "uei": "QLPEB23M93L5",
@@ -19,10 +19,22 @@
     "bazaarOffset": 55000
   },
   "sha256": {
-    "server.json": "e14e531cdec165cbedbf25359470d75d4c56c1c26c6bb18a4bfc18d385644708",
-    "wrangler.toml": "ba038390380cb34944eb7afe62d6c8ebea67ff4822789ed36ff3eb4454220ab5",
+    "server.json": "37eaf86b73c9ec80a08404612c297b3eb79d863edc8b8f2c27aa05af9b993685",
+    "wrangler.toml": "227a9a6614323ad9eac495d1543c9736e155885a6e8b0fefb7c740b952e33c89",
     "package.json": "b1380da2c62a1b562ad179fb8797c78fca9037e86501caa442801bee9554cde6",
-    "src/mpp_gate.ts": "8523eba2b730d43582b0a502d9e33454d7b999709a587158542b8515f40acc51",
+    "src/mpp_gate.ts": "aa4c1db33dfeb186261c31870e8768c70551eb702ef89c9dc098c49a6bdb8f55",
+    "src/discovery_billing.ts": "47797fb95706f845283e4513a4e02fd712710d6bbf734361e1190dc6ba7a04c1",
+    "src/worker.ts": "707afaf96f7bb1b868ad45546f87c5af58a06f2357741959815b97bb0f51cbf2",
     "LICENSE": "6182b51a4a5670b4ea7fe35f09de347704871b8eb0646238a8791e8f8d388832"
+  },
+  "endpoints": [
+    "https://api.directaccessadvisory.com/mcp",
+    "https://api.directaccessadvisory.com/v1/balance"
+  ],
+  "x402Pricing": {
+    "network": "eip155:8453",
+    "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "amountAtomic": "10000",
+    "priceUsd": "0.01"
   }
 }

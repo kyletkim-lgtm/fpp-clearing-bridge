@@ -977,7 +977,7 @@ async function handleProtectedRoutes(request: Request, env: Env): Promise<Respon
                 name: "fpp_smoke_test",
                 title: "Free Zero-Write Smoke Test (Up to 3 Legs)",
                 description:
-                  "Unauthenticated, rate-limited (5/min) zero-write sandbox preview proving deterministic MCP output and displaying Series A ($49 = 9,800 calls at $0.005/call) issuer-cleared transferable-key rights before checkout.",
+                  "Unauthenticated, rate-limited (5/min) zero-write sandbox preview proving deterministic MCP output and displaying live payment rails (prepaid Bearer $25 = 5,000 calls at $0.005/call with atomic transferable-key rights, Base USDC x402 v2 at $0.01/call, or Stripe SPT at $0.50/call) before checkout.",
                 annotations: {
                   title: "Free Zero-Write Smoke Test",
                   readOnlyHint: true,
