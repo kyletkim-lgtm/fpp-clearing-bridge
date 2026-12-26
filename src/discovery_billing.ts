@@ -11,6 +11,10 @@ const STRIPE_CHECKOUT_LINKS = {
   series_a_transferable_49: "https://buy.stripe.com/28E28qgKK9gY5XfbgzeEo0b"
 };
 
+const PUBLIC_STRIPE_CHECKOUT_LINKS = {
+  prepaid_api_credits: STRIPE_CHECKOUT_LINKS.prepaid_api_credits
+};
+
 const MAX_PAYLOAD_BYTES = 65536;
 
 const NO_STORE_HEADERS: Record<string, string> = {
@@ -366,7 +370,7 @@ function buildX402Payload(
 function buildOnboardingBody(unitCost: number, errorMsg: string) {
   return {
     error: errorMsg,
-    note: "MCP server/discover, initialize, notifications/*, ping, tools/list, resources/list, prompts/list, and fpp_smoke_test require no auth; metered tools/call accepts prepaid Bearer dat_live_* ($0.005/call via $49 pack), Base USDC x402 v2 exact ($0.05/call on eip155:8453 via PAYMENT-SIGNATURE), or direct Stripe SPT ($0.50/call via WWW-Authenticate: Payment). Free stateless tools: https://directaccessadvisory.com/mcp.",
+    note: "MCP server/discover, initialize, notifications/*, ping, tools/list, resources/list, prompts/list, and fpp_smoke_test require no auth; metered tools/call accepts prepaid Bearer dat_live_* ($0.005/call via $25 entry pack = 5,000 calls), Base USDC x402 v2 exact ($0.05/call on eip155:8453 via PAYMENT-SIGNATURE), or direct Stripe SPT ($0.50/call via WWW-Authenticate: Payment). Free stateless tools: https://directaccessadvisory.com/mcp.",
     x402Version: 2,
     freeSmokeTestTool: "fpp_smoke_test",
     unitPriceMicroUsd: unitCost,
@@ -375,7 +379,7 @@ function buildOnboardingBody(unitCost: number, errorMsg: string) {
     freeHandshakeMcp: "https://directaccessadvisory.com/mcp",
     freeVerifyEndpoint: "https://directaccessadvisory.com/api/v1/fpp/verify",
     freeQuoteEndpoint: "https://directaccessadvisory.com/api/v1/fpp/quote",
-    onboardingCheckoutLinks: STRIPE_CHECKOUT_LINKS,
+    onboardingCheckoutLinks: PUBLIC_STRIPE_CHECKOUT_LINKS,
     browserSuccessEndpoint: "https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}",
     claimEndpoint: "https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}",
     discovery: "https://api.directaccessadvisory.com/.well-known/mcp.json",
@@ -573,7 +577,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
             meteredMethods: ["tools/call"],
             scheme: "Bearer dat_live_*",
             unitPriceUsd: unitCost / 1_000_000,
-            checkoutLinks: STRIPE_CHECKOUT_LINKS
+            checkoutLinks: PUBLIC_STRIPE_CHECKOUT_LINKS
           },
           discovery: {
             serverCard: "https://api.directaccessadvisory.com/.well-known/mcp.json",
@@ -727,9 +731,12 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         },
         billing: {
           unitPriceMicroUsd: unitCost,
-          checkoutLinks: STRIPE_CHECKOUT_LINKS,
+          checkoutLinks: PUBLIC_STRIPE_CHECKOUT_LINKS,
           browserHandoffEndpoint: "https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}",
+          keyClaimMethod: "GET",
           keyClaimEndpoint: "https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}",
+          entryMinimumUsd: 25,
+          entryCallsIncluded: 5000,
           webhookEndpoint: "https://api.directaccessadvisory.com/v1/billing/webhook",
           atomicSessionStatusEndpoint: "https://directaccessadvisory.com/api/v1/fpp/session?batch_id={BATCH_ID}",
           checkoutRefreshEndpoint: "https://directaccessadvisory.com/api/v1/fpp/checkout/refresh"
@@ -742,6 +749,11 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           node5_fre902_14ProvenanceSeal: "attest_fre_902_14"
         },
         tools: [
+          {
+            name: "fpp_smoke_test",
+            description:
+              "FREE (No Key Required, 5/min zero-write sandbox): Proves live v8.2.1 MCP clearing output and deterministic SHA-256 receipt format on up to 3 legs before purchasing credits."
+          },
           {
             name: "balance_ledger_frame",
             description:
@@ -817,6 +829,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       "- Unbilled Clearing Quote & Exit Gate (No Key Required): GET/POST https://directaccessadvisory.com/api/v1/fpp/quote (5 consecutive SHA-256 matches, 0 errors)",
       "- Unified OpenAPI 3.1 Spec (18 paths): https://directaccessadvisory.com/openapi.json",
       "- Metered MCP Endpoint (discovery FREE; tools/call: Bearer dat_live_* $0.005/call prepaid | Base USDC x402 v2 $0.05/call on eip155:8453 | Stripe SPT $0.50/call): https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json | Version: 8.2.1)",
+      "- Free Live Smoke Test on v8.2.1 (No Key Required, 5/min): POST https://api.directaccessadvisory.com/mcp (JSON-RPC tools/call -> name: fpp_smoke_test, arguments: {})",
       "- Solver Node 1 (Atomic Financial EDI): MCP tool `balance_ledger_frame` & POST https://api.directaccessadvisory.com/v1/balance",
       "- Solver Node 2 (CMSI-FPP Wire Compaction): MCP tool `pack_cmsi_fpp_frame` (32-byte LE header Magic=0x434D5349, Ver=0x0008, Q1.15/UQ1.7)",
       "- Solver Node 3 (MET-13 Volumetric Lattice): MCP tool `compute_met13_lattice` (13-node phi-scaled spatial geometry & bounding tensor)",
@@ -824,7 +837,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       "- Solver Node 5 (FRE 902(14) Provenance Seal): MCP tool `attest_fre_902_14` & GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}",
       "- REST Clearing Endpoint: POST https://api.directaccessadvisory.com/v1/balance",
       "- Public FRE 902(14) Audit Verifier: GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}",
-      `- Automated Stripe Onboarding: Prepaid API Credits (${STRIPE_CHECKOUT_LINKS.prepaid_api_credits})`,
+      `- Automated Stripe Onboarding (Default Entry: $25 = 5,000 calls @ $0.005/call): ${STRIPE_CHECKOUT_LINKS.prepaid_api_credits}`,
       "- Browser Handoff & mcp.json Config: GET https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}",
       "- One-Time JSON Key Claim: GET https://api.directaccessadvisory.com/v1/billing/claim?session_id={CHECKOUT_SESSION_ID}",
       "- Atomic Batch Checkout Refresh (7-Day Window): POST https://directaccessadvisory.com/api/v1/fpp/checkout/refresh (X-Principal-Token required)"
@@ -1637,7 +1650,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
               freeMethods: ["server/discover", "initialize", "notifications/*", "ping", "tools/list", "resources/list", "resources/templates/list", "prompts/list"],
               freeSmokeTestTool: "fpp_smoke_test",
               meteredMethods: ["tools/call"],
-              onboardingCheckoutLinks: STRIPE_CHECKOUT_LINKS
+              onboardingCheckoutLinks: PUBLIC_STRIPE_CHECKOUT_LINKS
             }
           }
         },

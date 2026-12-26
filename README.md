@@ -7,14 +7,14 @@ Multi-leg payout splits (Stripe Connect, marketplace payouts, treasury allocatio
 - **Official MCP Registry:** `com.directaccessadvisory/fpp-clearing-bridge` (`v8.2.1`)
 - **Metered MCP Endpoint:** `https://api.directaccessadvisory.com/mcp`
 - **Free Encoding/Verify Gateway (`v1.3.0`):** `https://directaccessadvisory.com/mcp`
-- **Ed25519 Domain Proof:** `https://directaccessadvisory.com/.well-known/mcp-registry-auth`
+- **Ed25519 Domain Public Key (MCP Registry Namespace Ownership):** `https://directaccessadvisory.com/.well-known/mcp-registry-auth` *(publishes the domain Ed25519 public-key record verified by the Official MCP Registry against signed `com.directaccessadvisory/*` namespace manifests; fetching this file alone returns the public key rather than a standalone detached signature)*
 - **Entity:** Direct Access Technologies LLC (CAGE: `26UM9` | UEI: `QLPEB23M93L5`)
 
 ---
 
 ## 1. 60-Second Free Test (No Key Required)
 
-Run `fpp_smoke_test` directly against the live `v8.2.1` endpoint before buying credits:
+Run `fpp_smoke_test` (free, zero-write, 5/min) directly against the live `v8.2.1` endpoint before buying credits:
 
 ```bash
 curl -sS -X POST https://api.directaccessadvisory.com/mcp \
@@ -30,11 +30,13 @@ curl -sS -X POST https://api.directaccessadvisory.com/mcp \
   }'
 ```
 
-*(Note: `fpp_smoke_test` lives on `api.directaccessadvisory.com/mcp` `v8.2.1`. The separate zero-auth gateway at `directaccessadvisory.com/mcp` `v1.3.0` exposes `fpp_verify_frame`, `fpp_encode_frame`, `fpp_clear_quote`, and `fpp_canonical_state`.)*
+*(Note: `fpp_smoke_test` lives on `api.directaccessadvisory.com/mcp` `v8.2.1` and is listed in `/.well-known/mcp.json`. The separate zero-auth gateway at `directaccessadvisory.com/mcp` `v1.3.0` exposes `fpp_verify_frame`, `fpp_encode_frame`, `fpp_clear_quote`, and `fpp_canonical_state`.)*
 
 ---
 
-## 2. Worked 3-Leg Example (Synthetic Reference)
+## 2. Illustrative Worked 3-Leg Example (Synthetic Reference Data)
+
+> **Illustrative Synthetic Reference Only:** The figures below are synthetic test inputs demonstrating integer-cent clearing behavior -- not a live customer transaction or third-party audit engagement.
 
 Splitting `$100.00` evenly across 3 escrow legs leaves a rounding residual when handled as naive decimals:
 
@@ -81,22 +83,20 @@ All three rails execute the exact same clearing logic; choose based on convenien
 
 | Rail | Price / Call | Minimum / Access | Best For |
 | :--- | :---: | :---: | :--- |
-| **Prepaid Stripe API Key (Recommended)** | **`$0.005`** | **`$25` minimum (`5,000` calls)** | Developers & recurring production workflows |
+| **Prepaid Stripe API Key (Default Entry)** | **`$0.005`** | **`$25` minimum (`5,000` calls)** | Developers & recurring production workflows |
 | **Base USDC `x402` v2** | `$0.05` | Pay-per-call (`eip155:8453`, `50000` atomic USDC) | Autonomous agents with Base wallets |
 | **Stripe SPT (`WWW-Authenticate: Payment`)** | `$0.50` | Pay-per-call card charge | Ad-hoc / zero-prepay Stripe agent clients |
 
-- **Entry Stripe Checkout ($25 = 5,000 calls):** https://buy.stripe.com/6oU00i666dxe0CV5WfeEo0a
+- **Default Entry Stripe Checkout ($25 = 5,000 calls):** https://buy.stripe.com/6oU00i666dxe0CV5WfeEo0a
 
 ---
 
-## 4. Quickstart: Pay -> Claim Key -> Configure MCP
+## 4. Quickstart: Pay -> Claim Key (GET) -> Configure MCP
 
-1. **Pay:** Complete checkout at https://buy.stripe.com/6oU00i666dxe0CV5WfeEo0a ($25 minimum, 5,000 prepaid clearing calls). Save your Stripe Checkout `session_id` (starts with `cs_`).
-2. **Claim Key:** Retrieve your `dat_live_*` bearer key:
+1. **Pay:** Complete checkout at https://buy.stripe.com/6oU00i666dxe0CV5WfeEo0a ($25 minimum = 5,000 prepaid clearing calls). Stripe redirects to the browser handoff page (`GET https://api.directaccessadvisory.com/v1/billing/success?session_id={CHECKOUT_SESSION_ID}`) with one-click copy buttons for your Bearer key and `mcp.json`. Save your `session_id` (starts with `cs_`).
+2. **Programmatic One-Time Key Claim (`GET` only):** Retrieve your `dat_live_*` bearer key via `GET` with query parameter `session_id` (`POST` is not supported and returns HTTP 405):
 ```bash
-curl -sS -X POST https://api.directaccessadvisory.com/v1/billing/claim \
-  -H "Content-Type: application/json" \
-  -d '{ "session_id": "cs_test_OR_live_REDACTED" }'
+curl -sS "https://api.directaccessadvisory.com/v1/billing/claim?session_id=cs_live_REDACTED"
 ```
 Returns `{ "apiKey": "dat_live_REDACTED", "tenantId": "...", "creditedMicroUnits": ... }`.
 3. **Configure MCP Client:**
@@ -115,8 +115,8 @@ Returns `{ "apiKey": "dat_live_REDACTED", "tenantId": "...", "creditedMicroUnits
 ```
 
 ### Claim Troubleshooting & Billing Boundary
-- **Duplicate claim:** Re-submitting an already-claimed `session_id` returns the idempotent status without double-charging.
-- **Expired session / lost key:** Use the support path at https://directaccessadvisory.com/feedback?product=fpp-clearing-bridge with your `session_id` (never paste live bearer keys into feedback forms).
+- **Single-use atomic claim:** `GET /v1/billing/claim?session_id=...` reveals the raw `dat_live_*` key once and purges the cleartext secret from the claim table. Store the key immediately upon retrieval.
+- **Lost key or delayed webhook:** Wait 3-5 seconds and retry `GET /v1/billing/claim?session_id=...` if Stripe webhook delivery is in flight, or submit your `session_id` at https://directaccessadvisory.com/feedback?product=fpp-clearing-bridge (never paste live bearer keys into feedback forms).
 - **Debit policy:** Credits are debited only on authenticated metered `tools/call` executions (`fpp_smoke_test`, `initialize`, `tools/list`, and discovery routes are free).
 - **Scope & Evidentiary Boundary:** This service performs computational clearing, reconciliation, and SHA-256 receipt generation only -- it does not custody funds, execute settlement, or independently audit source records. It produces cryptographic integrity records intended to support authentication under applicable FRE 902(14) procedures; qualification, certification, and admissibility remain subject to the applicable legal process.
 
@@ -124,15 +124,15 @@ Returns `{ "apiKey": "dat_live_REDACTED", "tenantId": "...", "creditedMicroUnits
 
 ## 5. Autonomous DI Decision Sequence & Endpoints
 
-1. Discover manifest: `GET https://api.directaccessadvisory.com/.well-known/mcp.json` or `llms.txt`.
+1. Discover manifest: `GET https://api.directaccessadvisory.com/.well-known/mcp.json` or `GET https://api.directaccessadvisory.com/llms.txt`.
 2. Verify live rail free: call `fpp_smoke_test` on `https://api.directaccessadvisory.com/mcp` (`v8.2.1`).
-3. Authenticate via prepaid `Authorization: Bearer dat_live_*` ($0.005/call) or satisfy HTTP `402` via Base USDC `x402` ($0.05/call) / Stripe SPT ($0.50/call).
-4. Execute `balance_ledger_frame` and verify the returned SHA-256 digest at `/v1/verify/{sha256_hash}`.
+3. Authenticate via prepaid `Authorization: Bearer dat_live_*` ($0.005/call via $25 checkout -> `GET /v1/billing/claim?session_id=...`) or satisfy HTTP `402` via Base USDC `x402` ($0.05/call) / Stripe SPT ($0.50/call).
+4. Execute `balance_ledger_frame` and verify the returned SHA-256 digest at `GET https://api.directaccessadvisory.com/v1/verify/{sha256_hash}`.
 
 | Endpoint | Version | Auth | Exposed Tools |
 | :--- | :---: | :---: | :--- |
 | `https://directaccessadvisory.com/mcp` | `v1.3.0` | None | `fpp_verify_frame`, `fpp_encode_frame`, `fpp_clear_quote`, `fpp_canonical_state` |
-| `https://api.directaccessadvisory.com/mcp` | `v8.2.1` | Free for discovery/`fpp_smoke_test`; paid for metered calls | `fpp_smoke_test`, `balance_ledger_frame`, `pack_cmsi_fpp_frame`, `compute_met13_lattice`, `attest_fre_902_14` |
+| `https://api.directaccessadvisory.com/mcp` | `v8.2.1` | Free for discovery & `fpp_smoke_test`; paid for metered calls | `fpp_smoke_test` (FREE), `balance_ledger_frame`, `pack_cmsi_fpp_frame`, `compute_met13_lattice`, `attest_fre_902_14` |
 
 - **Report integration blockers or request an evaluation:** https://directaccessadvisory.com/feedback?product=fpp-clearing-bridge
 - **Agent discovery:** `https://api.directaccessadvisory.com/.well-known/mcp.json` | `https://api.directaccessadvisory.com/llms.txt`
