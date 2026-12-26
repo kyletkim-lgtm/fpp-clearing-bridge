@@ -1662,7 +1662,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       return jsonResponse(
         { jsonrpc: "2.0", id: mcpRpcId, error: { code: -32002, message: payMsg, data: buildOnboardingBody(unitCost, payMsg) } },
         402,
-        { "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, null, 0, payMsg, env), "Access-Control-Expose-Headers": "PAYMENT-REQUIRED" }
+        { "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, null, 0, payMsg, env), "Access-Control-Allow-Origin": "*", "Access-Control-Expose-Headers": "PAYMENT-REQUIRED" }
       );
     }
     return unauthorizedResponse("Unauthorized: Bearer API key required");
@@ -1703,7 +1703,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         402,
         {
           "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, row.tenant_id, row.credit_micro_units, undefined, env),
-          "Access-Control-Expose-Headers": "PAYMENT-REQUIRED"
+          "Access-Control-Allow-Origin": "*", "Access-Control-Expose-Headers": "PAYMENT-REQUIRED"
         }
       );
     }
@@ -1740,7 +1740,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           402,
           {
             "PAYMENT-REQUIRED": buildX402Payload(request.url, unitCost, row.tenant_id, remaining, undefined, env),
-            "Access-Control-Expose-Headers": "PAYMENT-REQUIRED"
+            "Access-Control-Allow-Origin": "*", "Access-Control-Expose-Headers": "PAYMENT-REQUIRED"
           }
         );
       }

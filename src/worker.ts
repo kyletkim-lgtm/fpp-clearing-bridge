@@ -841,6 +841,7 @@ async function handleProtectedRoutes(request: Request, env: Env): Promise<Respon
         },
         402,
         {
+          "Access-Control-Allow-Origin": "*",
           "WWW-Authenticate": `L402 realm="FPP-08-REV2", price_micro_usd="${unitMicroUsd}"`,
         }
       );

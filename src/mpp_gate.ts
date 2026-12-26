@@ -97,12 +97,6 @@ export const MPP_ROUTE_PRICES: Record<string, MppRoutePrice> = {
     decimals: 2,
     description: 'FRE 902(14) Chargeback / Dispute Verification Packet',
   },
-  '/api/v1/fpp/qbo-preflight': {
-    amountUsd: '0.50',
-    amountCents: 50,
-    decimals: 2,
-    description: 'QuickBooks Integer-Cent Equilibrium & SHA-256 Receipt',
-  },
   '/mcp#tools/call': {
     amountUsd: '0.50',
     amountCents: 50,
@@ -415,6 +409,7 @@ function buildMcp402Response(params: {
   const headers = new Headers({
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
     'Access-Control-Expose-Headers': EXPOSE_HEADERS_VALUE,
   });
   if (params.wwwAuth) headers.set('WWW-Authenticate', params.wwwAuth);
@@ -476,6 +471,7 @@ function buildHttp402WithDualRail(params: {
       'Access-Control-Expose-Headers',
       mergeExposedHeaders(headers.get('Access-Control-Expose-Headers')),
     );
+    headers.set('Access-Control-Allow-Origin', '*');
     if (params.paymentRequiredHeader) {
       headers.set('PAYMENT-REQUIRED', params.paymentRequiredHeader);
     }
@@ -488,6 +484,7 @@ function buildHttp402WithDualRail(params: {
   const headers = new Headers({
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
     'Access-Control-Expose-Headers': EXPOSE_HEADERS_VALUE,
   });
   if (params.paymentRequiredHeader) {
