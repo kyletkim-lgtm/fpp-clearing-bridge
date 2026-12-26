@@ -57,7 +57,7 @@ function jsonResponse(payload: unknown, status = 200, extraHeaders?: Record<stri
   "X-DAT-Docket": "DAT-IP-2026-FPP-08-REV2",
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, Stripe-Signature, Mcp-Method, Mcp-Name, MCP-Protocol-Version",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, PAYMENT-SIGNATURE, X-PAYMENT, X-Payment-Proof, Stripe-Signature, Mcp-Method, Mcp-Name, MCP-Protocol-Version",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
       ...extraHeaders
@@ -339,7 +339,7 @@ function buildX402Payload(
     accepts.push({
       scheme: "exact",
       network: env?.X402_NETWORK?.trim() || "eip155:8453",
-      amount: env?.X402_USDC_AMOUNT?.trim() || "50000",
+      amount: env?.X402_USDC_AMOUNT?.trim() || "10000",
       asset: env?.X402_ASSET?.trim() || "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
       payTo: x402PayTo,
       maxTimeoutSeconds: 300,
@@ -356,7 +356,7 @@ function buildX402Payload(
     error: errorMsg,
     resource: {
       url,
-      description: `CMSI-FPP metered clearing call ($${(unitCost / 1_000_000).toFixed(3)} prepaid Bearer, $0.05 Base USDC x402, or $0.50 Stripe SPT)`,
+      description: `CMSI-FPP metered clearing call ($${(unitCost / 1_000_000).toFixed(3)} prepaid Bearer, $0.01 Base USDC x402, or $0.50 Stripe SPT)`,
       mimeType: "application/json"
     },
     accepts
@@ -370,7 +370,7 @@ function buildX402Payload(
 function buildOnboardingBody(unitCost: number, errorMsg: string) {
   return {
     error: errorMsg,
-    note: "MCP server/discover, initialize, notifications/*, ping, tools/list, resources/list, prompts/list, and fpp_smoke_test require no auth; metered tools/call accepts prepaid Bearer dat_live_* ($0.005/call via $25 entry pack = 5,000 calls), Base USDC x402 v2 exact ($0.05/call on eip155:8453 via PAYMENT-SIGNATURE), or direct Stripe SPT ($0.50/call via WWW-Authenticate: Payment). Free stateless tools: https://directaccessadvisory.com/mcp.",
+    note: "MCP server/discover, initialize, notifications/*, ping, tools/list, resources/list, prompts/list, and fpp_smoke_test require no auth; metered tools/call accepts prepaid Bearer dat_live_* ($0.005/call via $25 entry pack = 5,000 calls), Base USDC x402 v2 exact ($0.01/call on eip155:8453 via PAYMENT-SIGNATURE), or direct Stripe SPT ($0.50/call via WWW-Authenticate: Payment). Free stateless tools: https://directaccessadvisory.com/mcp.",
     x402Version: 2,
     freeSmokeTestTool: "fpp_smoke_test",
     unitPriceMicroUsd: unitCost,
@@ -458,7 +458,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       headers: {
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization, Stripe-Signature, Mcp-Method, Mcp-Name, MCP-Protocol-Version"
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, PAYMENT-SIGNATURE, X-PAYMENT, X-Payment-Proof, Stripe-Signature, Mcp-Method, Mcp-Name, MCP-Protocol-Version"
       }
     });
   }
@@ -522,7 +522,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       request,
       new Response(
         [
-          "# Direct Access Technologies LLC - CMSI-FPP Clearing Bridge (v8.2.1)",
+          "# Direct Access Technologies LLC - CMSI-FPP Clearing Bridge (v8.2.2)",
           "Discovery-LLMs: https://api.directaccessadvisory.com/llms.txt",
           "Discovery-MCP: https://api.directaccessadvisory.com/.well-known/mcp.json",
           "Discovery-AgentCard: https://api.directaccessadvisory.com/.well-known/agent-card.json",
@@ -556,7 +556,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         {
           server: {
             name: "fpp-clearing-bridge",
-            version: "8.2.1",
+            version: "8.2.2",
             title: "CMSI-FPP Autonomous DI Clearing Bridge"
           },
           docket_id: BRIDGE_DOCKET_ID,
@@ -601,7 +601,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
     const xNet = xEnv.X402_NETWORK || "eip155:8453";
     const xAsset = xEnv.X402_ASSET || "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
     const xPayTo = xEnv.X402_PAY_TO || "0x91c418A009fc5747a3a270ABB51efC7eF667FeE5";
-    const xAmount = xEnv.X402_USDC_AMOUNT || "50000";
+    const xAmount = xEnv.X402_USDC_AMOUNT || "10000";
     return withHeadSupport(
       request,
       jsonResponse(
@@ -610,16 +610,16 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           x402Version: 2,
           provider: "Direct Access Technologies LLC",
           service: "fpp-clearing-bridge",
-          serviceVersion: "8.2.1",
+          serviceVersion: "8.2.2",
           docket: BRIDGE_DOCKET_ID,
-          resources: ["https://api.directaccessadvisory.com/mcp"],
+          resources: ["https://api.directaccessadvisory.com/mcp", "https://api.directaccessadvisory.com/v1/balance"],
           payment: {
             scheme: "exact",
             network: xNet,
             asset: xAsset,
             payTo: xPayTo,
             amount: xAmount,
-            priceUsd: 0.05,
+            priceUsd: Number((Number(xAmount) / 1_000_000).toFixed(6)),
             headerChallenge: "PAYMENT-REQUIRED",
             headerSignature: "PAYMENT-SIGNATURE"
           },
@@ -662,7 +662,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           description:
             "Zero-custody deterministic ledger clearing, CMSI-FPP v8 32-byte wire compaction, MET-13 geometry, and FRE 902(14) SHA-256 provenance.",
           url: "https://api.directaccessadvisory.com/mcp",
-          version: "8.2.1",
+          version: "8.2.2",
           provider: {
             organization: "Direct Access Technologies LLC",
             url: "https://directaccessadvisory.com",
@@ -721,7 +721,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           name_for_model: "fpp_clearing_bridge",
           description_for_human: "Zero-custody deterministic ledger clearing and FRE 902(14) cryptographic attestation.",
           description_for_model:
-            "Deterministic multi-leg decimal clearing, 32-byte CMSI-FPP framing, and FRE 902(14) SHA-256 receipts. Free discovery via POST /mcp; metered tools/call via Bearer dat_live_* ($0.005/call prepaid), Base USDC x402 v2 ($0.05/call on eip155:8453), or Stripe SPT ($0.50/call).",
+            "Deterministic multi-leg decimal clearing, 32-byte CMSI-FPP framing, and FRE 902(14) SHA-256 receipts. Free discovery via POST /mcp; metered tools/call via Bearer dat_live_* ($0.005/call prepaid), Base USDC x402 v2 ($0.01/call on eip155:8453), or Stripe SPT ($0.50/call).",
           auth: { type: "service_http", authorization_type: "bearer", checkout_url: STRIPE_CHECKOUT_LINKS.prepaid_api_credits },
           api: { type: "openapi", url: "https://api.directaccessadvisory.com/openapi.json" },
           mcp_server_card: "https://api.directaccessadvisory.com/.well-known/mcp.json",
@@ -749,7 +749,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         supportedProtocolVersions: ["2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05"],
         serverInfo: {
           name: "fpp-clearing-bridge",
-          version: "8.2.1",
+          version: "8.2.2",
           description:
             "CMSI-FPP Zero-Custody Deterministic Multi-Leg Ledger Clearing & FRE 902(14) Attestation Engine (Docket: DAT-IP-2026-FPP-08-REV2)",
           provider: {
@@ -803,7 +803,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           {
             name: "fpp_smoke_test",
             description:
-              "FREE (No Key Required, 5/min zero-write sandbox): Proves live v8.2.1 MCP clearing output and deterministic SHA-256 receipt format on up to 3 legs before purchasing credits."
+              "FREE (No Key Required, 5/min zero-write sandbox): Proves live v8.2.2 MCP clearing output and deterministic SHA-256 receipt format on up to 3 legs before purchasing credits."
           },
           {
             name: "balance_ledger_frame",
@@ -838,7 +838,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         openapi: "3.1.0",
         info: {
           title: "CMSI-FPP Autonomous DI Clearing Bridge",
-          version: "8.2.1",
+          version: "8.2.2",
           description:
             "Zero-custody deterministic ledger clearing and FRE 902(14) cryptographic provenance API operated by Direct Access Technologies LLC (CAGE: 26UM9 | UEI: QLPEB23M93L5). MCP discovery (server/discover, initialize, tools/list, resources/list, prompts/list) requires no auth; tools/call and POST /v1/balance require Bearer dat_live_*. For free stateless frame encoding, verification, and quoting, use https://directaccessadvisory.com/openapi.json and https://directaccessadvisory.com/mcp.",
           contact: { email: "kyle@directaccessadvisory.com", url: "https://directaccessadvisory.com" }
@@ -855,7 +855,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
           "/mcp": {
             post: {
               summary:
-                "JSON-RPC 2.0 MCP transport: discovery methods and fpp_smoke_test are open (no auth); metered tools/call accepts Bearer dat_live_* ($0.005/call prepaid), Base USDC x402 v2 exact ($0.05/call, eip155:8453), or Stripe SPT ($0.50/call)",
+                "JSON-RPC 2.0 MCP transport: discovery methods and fpp_smoke_test are open (no auth); metered tools/call accepts Bearer dat_live_* ($0.005/call prepaid), Base USDC x402 v2 exact ($0.01/call, eip155:8453), or Stripe SPT ($0.50/call)",
               security: []
             }
           },
@@ -879,8 +879,8 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
       "- Free CMSI-FPP v8 Frame Verifier (No Key Required): POST https://directaccessadvisory.com/api/v1/fpp/verify",
       "- Unbilled Clearing Quote & Exit Gate (No Key Required): GET/POST https://directaccessadvisory.com/api/v1/fpp/quote (5 consecutive SHA-256 matches, 0 errors)",
       "- Unified OpenAPI 3.1 Spec (18 paths): https://directaccessadvisory.com/openapi.json",
-      "- Metered MCP Endpoint (discovery FREE; tools/call: Bearer dat_live_* $0.005/call prepaid | Base USDC x402 v2 $0.05/call on eip155:8453 | Stripe SPT $0.50/call): https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json | Version: 8.2.1)",
-      "- Free Live Smoke Test on v8.2.1 (No Key Required, 5/min): POST https://api.directaccessadvisory.com/mcp (JSON-RPC tools/call -> name: fpp_smoke_test, arguments: {})",
+      "- Metered MCP Endpoint (discovery FREE; tools/call: Bearer dat_live_* $0.005/call prepaid | Base USDC x402 v2 $0.01/call on eip155:8453 | Stripe SPT $0.50/call): https://api.directaccessadvisory.com/mcp (Discovery: /.well-known/mcp.json | Version: 8.2.2)",
+      "- Free Live Smoke Test on v8.2.2 (No Key Required, 5/min): POST https://api.directaccessadvisory.com/mcp (JSON-RPC tools/call -> name: fpp_smoke_test, arguments: {})",
       "- Solver Node 1 (Atomic Financial EDI): MCP tool `balance_ledger_frame` & POST https://api.directaccessadvisory.com/v1/balance",
       "- Solver Node 2 (CMSI-FPP Wire Compaction): MCP tool `pack_cmsi_fpp_frame` (32-byte LE header Magic=0x434D5349, Ver=0x0008, Q1.15/UQ1.7)",
       "- Solver Node 3 (MET-13 Volumetric Lattice): MCP tool `compute_met13_lattice` (13-node phi-scaled spatial geometry & bounding tensor)",
@@ -1638,7 +1638,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
             _meta: {
               "io.modelcontextprotocol/serverInfo": {
                 name: "fpp-clearing-bridge",
-                version: "8.2.1",
+                version: "8.2.2",
                 title: "CMSI-FPP Autonomous DI Clearing Bridge (discovery & fpp_smoke_test free, 5/min zero-write; live tools/call Bearer metered)"
               }
             }
@@ -1708,6 +1708,35 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
         200
       );
     }
+    const calledToolName = typeof rpc.params?.name === "string" ? rpc.params.name.trim() : "";
+    const REGISTERED_METERED_MCP_TOOLS = new Set([
+      "balance_ledger_frame",
+      "pack_cmsi_fpp_frame",
+      "compute_met13_lattice",
+      "attest_fre_902_14"
+    ]);
+    if (!calledToolName || !REGISTERED_METERED_MCP_TOOLS.has(calledToolName)) {
+      return jsonResponse(
+        {
+          jsonrpc: "2.0",
+          id: rpcId,
+          error: {
+            code: -32602,
+            message: `Invalid params: unknown MCP tool '${calledToolName.slice(0, 64)}'`,
+            data: {
+              availableTools: [
+                "fpp_smoke_test",
+                "balance_ledger_frame",
+                "pack_cmsi_fpp_frame",
+                "compute_met13_lattice",
+                "attest_fre_902_14"
+              ]
+            }
+          }
+        },
+        200
+      );
+    }
   }
 
   // 7. Authenticate & atomically meter self-serve dat_live_* keys (protected routes only)
@@ -1722,7 +1751,7 @@ export async function handlePublicDiscoveryAndWebhook(request: Request, env: Bil
   if (!token) {
     if (isMcpRpcContext && mcpRpcMethod === "tools/call") {
       const toolLabel = mcpRpcToolName ? ` (${mcpRpcToolName.slice(0, 64)})` : "";
-      const payMsg = `Payment Required: Metered tools/call${toolLabel} accepts Bearer dat_live_* ($${(unitCost / 1_000_000).toFixed(3)}/call prepaid), Base USDC x402 v2 ($0.05/call, eip155:8453), or Stripe SPT ($0.50/call). Run fpp_smoke_test free with no key.`;
+      const payMsg = `Payment Required: Metered tools/call${toolLabel} accepts Bearer dat_live_* ($${(unitCost / 1_000_000).toFixed(3)}/call prepaid), Base USDC x402 v2 ($0.01/call, eip155:8453), or Stripe SPT ($0.50/call). Run fpp_smoke_test free with no key.`;
       return jsonResponse(
         { jsonrpc: "2.0", id: mcpRpcId, error: { code: -32002, message: payMsg, data: buildOnboardingBody(unitCost, payMsg) } },
         402,

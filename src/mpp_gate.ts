@@ -88,8 +88,8 @@ interface X402SettleResponse {
 }
 
 // mppx@0.24.0 stripe/charge enforces minimumChargeAmountByCurrency.usd = 50n ($0.50).
-// Base USDC x402 v2 exact rail clears per-call at $0.05 (50000 atomic units, 6 decimals).
-// High-frequency $0.005/call metering stays on prepaid Bearer dat_live_* keys ($49 = 9,800 calls).
+// Base USDC x402 v2 exact rail clears per-call at $0.01 (10000 atomic units, 6 decimals).
+// High-frequency $0.005/call metering stays on prepaid Bearer dat_live_* keys ($25 = 5,000 calls).
 export const MPP_ROUTE_PRICES: Record<string, MppRoutePrice> = {
   '/api/v1/fpp/dispute-packet': {
     amountUsd: '0.50',
@@ -103,12 +103,18 @@ export const MPP_ROUTE_PRICES: Record<string, MppRoutePrice> = {
     decimals: 2,
     description: 'fpp-clearing-bridge Metered MCP Tool Execution',
   },
+  '/v1/balance': {
+    amountUsd: '0.50',
+    amountCents: 50,
+    decimals: 2,
+    description: 'fpp-clearing-bridge Deterministic Multi-Leg Ledger Clearing (REST)',
+  },
 };
 
 const MAX_MCP_BODY_BYTES = 65536;
 const DEFAULT_BASE_NETWORK = 'eip155:8453';
 const DEFAULT_BASE_USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
-const DEFAULT_X402_USDC_ATOMIC = '50000';
+const DEFAULT_X402_USDC_ATOMIC = '10000';
 const DEFAULT_CDP_FACILITATOR_URL = 'https://api.cdp.coinbase.com/platform/v2/x402';
 const EXPOSE_HEADERS_VALUE =
   'WWW-Authenticate, Payment-Receipt, PAYMENT-REQUIRED, PAYMENT-RESPONSE';
@@ -449,7 +455,7 @@ function buildMcp402Response(params: {
           currency: 'usd',
           description: params.price.description,
           prepaidRateUsd: '0.005',
-          prepaidPortal: 'https://directaccessadvisory.com/disputes',
+          prepaidPortal: 'https://buy.stripe.com/6oU00i666dxe0CV5WfeEo0a',
         },
       },
     }),
@@ -1303,7 +1309,9 @@ export async function tryMppChallengeForRequest(
 ): Promise<Response | null> {
   if (request.method !== 'POST') return null;
   const u = new URL(request.url);
-  if (u.pathname !== '/mcp') return null;
+  const isMcpRoute = u.pathname === '/mcp';
+  const isBalanceRoute = u.pathname === '/v1/balance';
+  if (!isMcpRoute && !isBalanceRoute) return null;
   if (hasAnyBearerToken(request)) return null;
 
   const contentLength = Number(request.headers.get('Content-Length') || 0);
@@ -1320,24 +1328,35 @@ export async function tryMppChallengeForRequest(
     method?: string;
     params?: { name?: string; arguments?: Record<string, unknown> };
   } | null = null;
-  if (!isEmptyProbe) {
-    try {
-      rpc = JSON.parse(trimmedBody);
-    } catch {
+  if (isMcpRoute) {
+    if (!isEmptyProbe) {
+      try {
+        rpc = JSON.parse(trimmedBody);
+      } catch {
+        return null;
+      }
+      if (rpc?.method !== 'tools/call') return null;
+    }
+
+    const toolName = rpc?.params?.name;
+    if (
+      toolName === 'fpp_smoke_test' ||
+      (toolName === 'balance_ledger_frame' && rpc?.params?.arguments?.smokeTest === true)
+    ) {
       return null;
     }
-    if (rpc?.method !== 'tools/call') return null;
+    const registeredMeteredTools = new Set([
+      'balance_ledger_frame',
+      'pack_cmsi_fpp_frame',
+      'compute_met13_lattice',
+      'attest_fre_902_14',
+    ]);
+    if (!isEmptyProbe && (typeof toolName !== 'string' || !registeredMeteredTools.has(toolName))) {
+      return null;
+    }
   }
 
-  const toolName = rpc?.params?.name;
-  if (
-    toolName === 'fpp_smoke_test' ||
-    (toolName === 'balance_ledger_frame' && rpc?.params?.arguments?.smokeTest === true)
-  ) {
-    return null;
-  }
-
-  const routeKey = '/mcp#tools/call';
+  const routeKey = isBalanceRoute ? '/v1/balance' : '/mcp#tools/call';
   const price = MPP_ROUTE_PRICES[routeKey];
   const x402Cfg = getX402Config(env);
 
@@ -1381,9 +1400,60 @@ export async function tryMppChallengeForRequest(
     return mppUnavailableResponse(rpc?.id ?? null);
   }
 
+  const buildRestBalance402 = (
+    baseHeaders: Headers | null,
+    x402Built: { headerValue: string; requirement: Record<string, unknown> } | null,
+  ): Response => {
+    const headers = baseHeaders ? new Headers(baseHeaders) : new Headers();
+    headers.set('Cache-Control', 'no-store');
+    headers.set('Content-Type', 'application/json; charset=utf-8');
+    headers.set('Access-Control-Allow-Origin', '*');
+    headers.set(
+      'Access-Control-Expose-Headers',
+      mergeExposedHeaders(headers.get('Access-Control-Expose-Headers')),
+    );
+    if (x402Built?.headerValue) {
+      headers.set('PAYMENT-REQUIRED', x402Built.headerValue);
+    }
+    return new Response(
+      JSON.stringify({
+        error: 'Payment Required',
+        route: '/v1/balance',
+        paymentRequired: true,
+        ...(x402Cfg
+          ? {
+              x402: {
+                scheme: 'exact',
+                network: x402Cfg.network,
+                asset: x402Cfg.asset,
+                payTo: x402Cfg.payTo,
+                amountAtomic: x402Cfg.amountAtomic,
+                amountUsd: x402Cfg.amountUsd,
+                headerSignature: 'PAYMENT-SIGNATURE',
+              },
+            }
+          : {}),
+        stripeSpt: {
+          amountUsd: price.amountUsd,
+          currency: 'usd',
+          description: price.description,
+        },
+        prepaid: {
+          rateUsdPerCall: '0.005',
+          entryPackUsd: 25,
+          entryPackCalls: 5000,
+          checkoutUrl: 'https://buy.stripe.com/6oU00i666dxe0CV5WfeEo0a',
+        },
+        ...(x402Built?.requirement ? { x402Requirement: x402Built.requirement } : {}),
+      }),
+      { status: 402, headers },
+    );
+  };
+
   if (outcome.disabled) {
     if (!x402Cfg) return null;
     const x402Only = buildX402PaymentRequired(request.url, routeKey, price, x402Cfg);
+    if (isBalanceRoute) return buildRestBalance402(null, x402Only);
     return buildMcp402Response({
       rpcId: rpc?.id ?? null,
       wwwAuth: null,
@@ -1399,6 +1469,7 @@ export async function tryMppChallengeForRequest(
     const x402Built = x402Cfg
       ? buildX402PaymentRequired(request.url, routeKey, price, x402Cfg)
       : null;
+    if (isBalanceRoute) return buildRestBalance402(chargeResult.challenge.headers, x402Built);
     return buildMcp402Response({
       rpcId: rpc?.id ?? null,
       wwwAuth: chargeResult.challenge.headers.get('WWW-Authenticate') ?? null,
@@ -1430,7 +1501,7 @@ export async function tryMppChallengeForRequest(
     await logMppSettlement(
       env.FPP_LEDGER,
       routeKey,
-      'mcp-32042',
+      isBalanceRoute ? 'rest-402' : 'mcp-32042',
       price.amountCents,
       'usd',
       receiptHeader,

@@ -561,7 +561,7 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Payment-Proof, Mcp-Method, Mcp-Name",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, PAYMENT-SIGNATURE, X-PAYMENT, X-Payment-Proof, Stripe-Signature, Mcp-Method, Mcp-Name, MCP-Protocol-Version",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
       ...extraHeaders,
@@ -693,7 +693,7 @@ async function handleProtectedRoutes(request: Request, env: Env): Promise<Respon
       headers: {
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Payment-Proof, Mcp-Method, Mcp-Name",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, PAYMENT-SIGNATURE, X-PAYMENT, X-Payment-Proof, Stripe-Signature, Mcp-Method, Mcp-Name, MCP-Protocol-Version",
       },
     });
   }
@@ -778,18 +778,33 @@ async function handleProtectedRoutes(request: Request, env: Env): Promise<Respon
         const previewHash = await sha256StringHex(`SANDBOX_SMOKE_TEST|${JSON.stringify(rawLegs)}`);
         const smokeResult = {
           mode: "sandbox_smoke_test",
+          serviceVersion: "8.2.2",
           zeroWriteConfirmed: true,
-          note: "Zero-write in-memory preview (max 3 legs). For live clearing & FRE 902(14) sealing, use a Bearer dat_live_* key.",
+          note: "Zero-write in-memory preview (max 3 legs). For live clearing & FRE 902(14) sealing, use prepaid Bearer dat_live_* ($0.005/call via $25 entry pack = 5,000 calls), Base USDC x402 v2 ($0.01/call via PAYMENT-SIGNATURE), or Stripe SPT ($0.50/call via WWW-Authenticate: Payment).",
           currency: String(rpcPreview?.params?.arguments?.currency || "USD"),
           legsReceived: rawLegs.length,
           legs: rawLegs,
           previewDigest: previewHash,
           productionSeal: false,
-          activeIssuance: {
-            series: "Series A",
-            priceUsd: 49,
-            turnsIncluded: 9800,
-            effectiveRateUsdPerTurn: 0.005,
+          paymentRails: {
+            prepaidBearer: {
+              entryPackUsd: 25,
+              callsIncluded: 5000,
+              effectiveRateUsdPerCall: 0.005,
+              checkoutUrl: "https://buy.stripe.com/6oU00i666dxe0CV5WfeEo0a",
+            },
+            x402BaseUsdc: {
+              protocol: "x402-v2-exact",
+              network: "eip155:8453",
+              asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              priceUsd: 0.01,
+              amountAtomic: "10000",
+              headerSignature: "PAYMENT-SIGNATURE",
+            },
+            stripeSpt: {
+              priceUsd: 0.5,
+              headerChallenge: "WWW-Authenticate",
+            },
           },
           transferabilityRights: {
             model: "issuer_cleared_cost_recovery",
@@ -946,7 +961,7 @@ async function handleProtectedRoutes(request: Request, env: Env): Promise<Respon
           id: rpc.id,
           result: {
             protocolVersion: negotiatedProto,
-            serverInfo: { name: "fpp-clearing-bridge", version: "8.2.1" },
+            serverInfo: { name: "fpp-clearing-bridge", version: "8.2.2" },
             capabilities: { tools: { listChanged: false } },
           },
         });
