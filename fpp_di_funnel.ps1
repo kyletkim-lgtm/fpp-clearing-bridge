@@ -1,5 +1,6 @@
-param(
-    [int]$Hours = 168
+﻿param(
+    [ValidateRange(1,8760)][int]$Hours = 168,
+    [switch]$CohortOnly, [switch]$IncludeTrace
 )
 $ErrorActionPreference = 'Continue'
 $crlf = [Environment]::NewLine
@@ -29,8 +30,39 @@ function Invoke-D1Table([string]$Title, [string]$Sql) {
     return ($lines -join $crlf)
 }
 
+function Get-OrderedCohorts {
+    $sql = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'cohort.sql')).Replace('__SECONDS__', [string]($Hours*3600)).Replace('__FILTER__',$proberFilter)
+    # Avoid cmd.exe expansion of percent-delimited LIKE patterns.
+    $sql = $sql.Replace('%', "'||char(37)||'")
+    $sql = $sql -replace '\s+', ' '
+    if ($sql.Length -gt 7600) { throw 'Query exceeds Windows command budget' }
+    $json = & npx.cmd --no-install wrangler d1 execute fpp-ledger --remote --json --command $sql | Out-String
+    if ($LASTEXITCODE -ne 0) { throw 'D1 cohort read failed. Results unavailable.' }
+    $r = @(ConvertFrom-Json -InputObject $json -ErrorAction Stop)
+    if ($r.Count -ne 1 -or !$r[0].success -or $null -eq $r[0].results) { throw 'Incomplete D1 cohort response' }
+    $rows = @($r[0].results)
+    "[5. Ordered MCP 402 cohorts / $Hours hours / $($rows.Count) daily identifiers]"
+    'First action and highest observed stage across the window. Equal UTC timestamps use insertion order.'
+    'A none | B same-tool retry | C billing inquiry | D billing error | E claim HTTP 200 | OTHER unclassified'
+    'F verified paid usage and G external settlement unavailable without a transaction link. Raw 200 is not proof.'
+    foreach ($stage in 'A','B','C','D','E','OTHER') {
+        "$stage = $(@($rows | Where-Object stage -eq $stage).Count)"
+    }
+    foreach ($seconds in 60,600,3600) {
+        $mature = @($rows | Where-Object censored -eq 0)
+        $n = @($mature | Where-Object { $null -ne $_.delay_s -and $_.delay_s -le $seconds }).Count
+        "Next action within ${seconds}s = $n / $($mature.Count) fully observable 1h windows"
+    }
+    "Incomplete 1h windows (UTC rollover or recent) = $($rows.Count - $mature.Count)"
+    $rows | Group-Object next_action,next_status | Select-Object Count,Name | Format-Table | Out-String -Width 240
+    "Same-tool repeated challenges = $(($rows | Measure-Object -Property repeats -Sum).Sum)"
+    "Raw MCP 200 after challenge = $(($rows | Measure-Object -Property raw200 -Sum).Sum)"
+    $rows | Group-Object tool,stage | Select-Object Count,Name | Format-Table | Out-String -Width 240
+    if ($IncludeTrace) { $rows | ConvertTo-Csv -NoTypeInformation }
+}
 Push-Location $PSScriptRoot
 try {
+    if (-not $CohortOnly) {
     # BUCKET A: HARD FAULTS & CONVERSION BARRIERS (CRITICAL PINNED FIRST)
     $qBarriers = "SELECT alert_type, path, st, hits, detail, last_utc FROM (SELECT 0 AS sev, 'CRITICAL_STRIPE_401' AS alert_type, path, 401 AS st, COUNT(*) AS hits, SUBSTR(ua_short,1,36) AS detail, MAX(created_at_utc) AS last_utc FROM edge_401_audit WHERE created_at_utc >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-${Hours} hours') AND ua_short LIKE 'Stripe/%' GROUP BY path, detail UNION ALL SELECT CASE WHEN http_status >= 500 THEN 0 ELSE 1 END AS sev, CASE WHEN http_status >= 500 THEN 'CRITICAL_5XX_EDGE' WHEN path LIKE '/v1/billing/%' AND http_status >= 400 THEN 'BARRIER_BILLING_ERR' WHEN path = '/v1/balance' AND http_status IN (400,405) THEN 'BARRIER_BALANCE_ERR' ELSE 'OTHER_BARRIER' END AS alert_type, path, http_status AS st, COUNT(*) AS hits, SUBSTR(phase_gate,1,36) AS detail, MAX(hit_at_utc) AS last_utc FROM edge_source_hits WHERE host = 'api.directaccessadvisory.com' AND hit_epoch >= CAST(strftime('%s','now','-${Hours} hours') AS INTEGER) AND (http_status >= 500 OR (path LIKE '/v1/billing/%' AND http_status >= 400) OR (path = '/v1/balance' AND http_status IN (400,405))) AND $proberFilter GROUP BY sev, alert_type, path, http_status, detail) ORDER BY sev ASC, hits DESC LIMIT 20;"
     $out += Invoke-D1Table "0. BUCKET A — ${Hours}H HARD FAULTS & BARRIERS (CRITICAL FIRST)" $qBarriers
@@ -54,10 +86,12 @@ try {
 
     $q401 = "SELECT host, method, path, COUNT(*) AS hits, SUBSTR(ua_short,1,40) AS ua, MAX(created_at_utc) AS last_utc FROM edge_401_audit WHERE created_at_utc >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-${Hours} hours') AND path NOT IN ('/.env','/appsettings.json','/docker-compose.yml','/env.js','/wp-login.php') GROUP BY host, method, path, ua ORDER BY hits DESC LIMIT 15;"
     $out += Invoke-D1Table "4. ${Hours}H REAL API 401 REJECTIONS (SCANNER NOISE FILTERED)" $q401
+    }
+    $out += Get-OrderedCohorts
 } finally {
     Pop-Location
 }
 
 $report = $out -join ($crlf + $crlf)
-$report | Set-Clipboard
+if (-not $CohortOnly) { $report | Set-Clipboard }
 Write-Output $report
